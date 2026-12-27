@@ -8,17 +8,26 @@
 </head>
 <body>
   <header>
-    <h1>Plate Pocketer <span style="color:var(--muted);font-weight:400;">v0.4</span></h1>
+    <h1>Plate Pocketer <span style="color:var(--muted);font-weight:400;">v0.5</span></h1>
     <span id="plateMeta" style="font-size:12px;color:var(--muted);"></span>
     <button id="unitMmBtn" class="unit-btn active">mm</button>
     <button id="unitInBtn" class="unit-btn">in</button>
-    <label class="btn">Upload .DXF <input id="dxfInput" type="file" accept=".dxf" hidden /></label>
+    <label class="btn">Upload .DXF / .STEP <input id="dxfInput" type="file" accept=".dxf,.step,.stp" hidden /></label>
     <button id="demoBtn">Demo Plate</button>
     <button id="resetViewBtn">Reset Zoom</button>
   </header>
 
   <main>
     <aside>
+      <section id="asmSection" style="display:none;">
+        <h2>STEP Plates (<span id="asmCount">0</span>)</h2>
+        <div class="card">
+          <input id="asmFilter" type="text" placeholder="Filter by part name (e.g. plate, _PKT)..." style="width:100%;margin-bottom:6px;" />
+          <div id="asmList" style="max-height:150px;overflow-y:auto;"></div>
+          <button id="downloadAsmBtn" class="success" style="width:100%;margin-top:6px;display:none;">Download Pocketed Assembly .STEP</button>
+        </div>
+      </section>
+
       <section>
         <h2>Hole Groups <button id="autoAssignBtn" style="padding:2px 7px;font-size:11px;">Auto-Assign</button></h2>
         <div id="groupsList" class="card"></div>
@@ -93,11 +102,10 @@
             <span>Strategy:</span>
             <select id="strategy">
               <option value="truss" selected>Adaptive Truss (FEA)</option>
-              <option value="simp_poly">SIMP (Polygonal)</option>
-              <option value="simp_organic">SIMP (Organic)</option>
+              <option value="isogrid">FEA Isogrid (Equilateral)</option>
             </select>
           </div>
-          <div class="row" id="cellRow"><span>Max Span: <b id="cellVal">48.0 mm</b></span><input id="cellSize" type="range" min="22" max="90" step="2" value="48" /></div>
+          <div class="row" id="cellRow"><span>Cell Span: <b id="cellVal">48.0 mm</b></span><input id="cellSize" type="range" min="22" max="90" step="2" value="48" /></div>
           <div class="row">
             <span>Global Frame Stiffness:</span>
             <input id="frameStiff" type="checkbox" checked />
@@ -105,9 +113,9 @@
           <div class="row">
             <span>Mesh Quality:</span>
             <select id="quality">
-              <option value="fast">Fast (~1s)</option>
-              <option value="balanced" selected>Balanced (~2-4s)</option>
-              <option value="fine">Fine (~6-10s)</option>
+              <option value="fast">Fast (~0.2s)</option>
+              <option value="balanced" selected>Balanced (~0.4s)</option>
+              <option value="fine">Fine (~0.8s)</option>
             </select>
           </div>
           <div class="row" style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border);">
@@ -143,12 +151,13 @@
       <div style="display:flex;flex-direction:column;gap:8px;margin-top:auto;">
         <button id="optimizeBtn" class="primary">Optimize Plate</button>
         <button id="downloadBtn" class="success" style="display:none;">Download Pocketed .DXF</button>
+        <button id="downloadStepBtn" class="success" style="display:none;">Download Pocketed .STEP (3D)</button>
       </div>
     </aside>
 
     <div id="viewport">
       <svg id="canvas"></svg>
-      <div class="hud">Click = select • Shift+Click = multi-select • Scroll = zoom • Drag = pan • Drop any .DXF here</div>
+      <div class="hud">Click = select • Shift+Click = multi-select • Scroll = zoom • Drag = pan • Drop any .DXF or .STEP here</div>
     </div>
   </main>
 

@@ -4,6 +4,8 @@ const ROLE_COLORS = {
 };
 
 let plate = null;
+let assembly = null;
+let optimizedPlateIds = new Set();
 let optResult = null;
 let unit = "mm";
 let holeConfigs = new Map();
@@ -21,15 +23,62 @@ const fmtLen = (mm, prec = 1) =>
 
 async function loadDemo() {
   const res = await fetch("/api/demo", { method: "POST" });
-  setPlate(await res.json(), true);
+  const payload = await res.json();
+  assembly = null;
+  optimizedPlateIds.clear();
+  renderAssemblyList();
+  setPlate(payload.plate, true);
 }
 
 async function uploadFile(file) {
   const fd = new FormData();
   fd.append("file", file);
-  const res = await fetch("/api/upload", { method: "POST", body: fd });
-  if (!res.ok) { alert((await res.json()).detail); return; }
+  const btn = document.getElementById("optimizeBtn");
+  btn.textContent = "Parsing CAD file...";
+  btn.disabled = true;
+  try {
+    const res = await fetch("/api/upload", { method: "POST", body: fd });
+    if (!res.ok) { alert((await res.json()).detail); return; }
+    const payload = await res.json();
+    assembly = payload.assembly;
+    optimizedPlateIds.clear();
+    renderAssemblyList();
+    setPlate(payload.plate, false);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Optimize Plate";
+  }
+}
+
+async function selectAssemblyPlate(plateId) {
+  const res = await fetch(`/api/plates/${plateId}`);
+  if (!res.ok) return;
   setPlate(await res.json(), false);
+  renderAssemblyList();
+}
+
+function renderAssemblyList() {
+  const sec = document.getElementById("asmSection");
+  if (!assembly || !assembly.plates || assembly.plates.length <= 1) {
+    sec.style.display = "none";
+    return;
+  }
+  sec.style.display = "block";
+  const q = (document.getElementById("asmFilter").value || "").trim().toLowerCase();
+  const filtered = assembly.plates.filter(p => !q || p.name.toLowerCase().includes(q));
+  document.getElementById("asmCount").textContent = `${filtered.length}/${assembly.plates.length}`;
+  const list = document.getElementById("asmList");
+  list.innerHTML = "";
+  filtered.forEach(p => {
+    const btn = document.createElement("button");
+    btn.className = "group-btn";
+    if (plate && plate.id === p.id) btn.style.borderColor = "#38bdf8";
+    const done = optimizedPlateIds.has(p.id) ? "✓ " : "";
+    btn.innerHTML = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:170px;" title="${p.name}">${done}${p.name}</span><span class="badge">${p.thickness_mm}mm</span>`;
+    btn.onclick = () => selectAssemblyPlate(p.id);
+    list.appendChild(btn);
+  });
+  document.getElementById("downloadAsmBtn").style.display = optimizedPlateIds.size > 0 ? "block" : "none";
 }
 
 function setPlate(data, autoAssign = false) {
@@ -46,6 +95,7 @@ function setPlate(data, autoAssign = false) {
   document.getElementById("warnBox").style.display = "none";
   document.getElementById("resultSection").style.display = "none";
   document.getElementById("downloadBtn").style.display = "none";
+  document.getElementById("downloadStepBtn").style.display = "none";
   fitView();
   renderGroups();
   renderSVG();
@@ -290,7 +340,10 @@ async function runOptimization() {
     bw.textContent = data.buckling_warning || "";
     document.getElementById("kpiFooter").textContent = `${data.pockets_count} pockets • ${data.elapsed_s}s • Stiffness kept: ${data.stiffness_retained_pct}%`;
     document.getElementById("cbarPeak").textContent = `${data.peak_stress_mpa} MPa`;
+    optimizedPlateIds.add(plate.id);
     document.getElementById("downloadBtn").style.display = "block";
+    document.getElementById("downloadStepBtn").style.display = plate.is_step ? "block" : "none";
+    renderAssemblyList();
   } finally {
     btn.disabled = false; btn.textContent = "Optimize Plate";
   }
@@ -311,6 +364,9 @@ document.getElementById("autoAssignBtn").onclick = () => autoAssignHoles(true);
 document.getElementById("resetViewBtn").onclick = fitView;
 document.getElementById("optimizeBtn").onclick = runOptimization;
 document.getElementById("downloadBtn").onclick = () => plate && (window.location.href = `/api/plates/${plate.id}/export.dxf`);
+document.getElementById("downloadStepBtn").onclick = () => plate && (window.location.href = `/api/plates/${plate.id}/export.step`);
+document.getElementById("downloadAsmBtn").onclick = () => assembly && (window.location.href = `/api/assemblies/${assembly.id}/export.step`);
+document.getElementById("asmFilter").addEventListener("input", renderAssemblyList);
 document.getElementById("showHeatmap").onchange = () => {
   document.getElementById("cbarWrap").style.display = document.getElementById("showHeatmap").checked ? "block" : "none";
   renderSVG();
@@ -364,8 +420,6 @@ window.addEventListener("mousemove", e => {
 svg.addEventListener("click", () => { if (didPan) return; selectedIds.clear(); renderSVG(); syncInspector(); });
 window.addEventListener("resize", fitView);
 
-document.getElementById("strategy").onchange = () => {
-  document.getElementById("cellRow").style.display = document.getElementById("strategy").value === "truss" ? "flex" : "none";
-};
+
 
 loadDemo();

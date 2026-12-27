@@ -9,7 +9,7 @@ from shapely.geometry import Polygon
 
 HoleRole = Literal["none", "fixed", "load_omni", "load_dir", "keepout", "ignore"]
 QualityLevel = Literal["fast", "balanced", "fine"]
-StrategyType = Literal["truss", "simp_poly", "simp_organic"]
+StrategyType = Literal["truss", "isogrid"]
 
 
 @dataclass
@@ -77,5 +77,5 @@ class OptimizeRequest(PreviewRequest):
     quality: QualityLevel = "balanced"
     min_rib_mm: float = Field(default=4.0, ge=1.5, le=20.0)
     strategy: StrategyType = "truss"
-    cell_size_mm: float = Field(default=48.0, ge=18.0, le=120.0)
+    cell_size_mm: float = Field(default=44.0, ge=18.0, le=120.0)
     frame_stiffness: bool = True

@@ -13,9 +13,9 @@ def test_materials_endpoint() -> None:
     assert {"al_6061", "al_7075", "polycarb", "carbon"}.issubset(ids)
 
 
-@pytest.mark.parametrize("strategy", ["truss", "simp_poly"])
+@pytest.mark.parametrize("strategy", ["truss", "isogrid"])
 def test_optimize_physical_metrics_and_buckling(strategy: str) -> None:
-    plate = client.post("/api/demo").json()
+    plate = client.post("/api/demo").json()["plate"]
     holes = [
         {"id": h["id"], "role": "load_omni" if h["diameter_mm"] > 15 else "fixed", "force_n": 500.0}
         for h in plate["holes"]

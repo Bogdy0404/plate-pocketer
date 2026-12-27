@@ -42,7 +42,7 @@ def test_dxf_parser_roundtrip() -> None:
 def test_api_demo_and_preview() -> None:
     r = client.post("/api/demo")
     assert r.status_code == 200
-    data = r.json()
+    data = r.json()["plate"]
     assert len(data["diameter_groups"]) == 2
     base_pct = data["keepout_pct"]
 

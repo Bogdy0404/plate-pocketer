@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from pathlib import Path
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 import uvicorn
@@ -13,21 +13,44 @@ from pocketer.geometry import compute_keepout, create_demo_plate, load_dxf_bytes
 from pocketer.materials import MATERIALS
 from pocketer.models import OptimizationResult, OptimizeRequest, Plate2D, PreviewRequest
 from pocketer.optimizer import optimize_plate
+from pocketer.step_io import (
+    STEP_AVAILABLE,
+    StepAssemblyContext,
+    StepPlateContext,
+    cut_pockets_on_solid,
+    export_pocketed_assembly_step,
+    export_pocketed_plate_step,
+    load_step_bytes,
+)
 
 STATIC_DIR = Path(__file__).parent / "static"
-MAX_CACHED_PLATES = 50
+MAX_CACHED_PLATES = 120
 
-app = FastAPI(title="Plate Pocketer", version="0.4.0")
+app = FastAPI(title="Plate Pocketer", version="0.5.0")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
 _PLATES: OrderedDict[str, Plate2D] = OrderedDict()
 _RESULTS: dict[str, OptimizationResult] = {}
+_STEP_PLATES: dict[str, StepPlateContext] = {}
+_STEP_ASSEMBLIES: dict[str, StepAssemblyContext] = {}
 
 
-def _store_plate(plate: Plate2D) -> None:
+def _store_plate(plate: Plate2D, step_ctx: StepPlateContext | None = None) -> None:
     _PLATES[plate.id] = plate
+    if step_ctx is not None:
+        _STEP_PLATES[plate.id] = step_ctx
     while len(_PLATES) > MAX_CACHED_PLATES:
         old_id, _ = _PLATES.popitem(last=False)
         _RESULTS.pop(old_id, None)
+        _STEP_PLATES.pop(old_id, None)
+
+
+def _plate_payload(plate: Plate2D) -> dict:
+    data = serialize_plate(plate)
+    sctx = _STEP_PLATES.get(plate.id)
+    data["is_step"] = sctx is not None
+    data["assembly_id"] = sctx.assembly_id if sctx else None
+    return data
 
 
 @app.get("/")
@@ -36,8 +59,8 @@ def index() -> FileResponse:
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok", "version": "0.4.0"}
+def health() -> dict:
+    return {"status": "ok", "version": "0.5.0", "step_available": STEP_AVAILABLE}
 
 
 @app.get("/api/materials")
@@ -58,20 +81,71 @@ def list_materials() -> list[dict]:
 def load_demo() -> dict:
     plate = create_demo_plate()
     _store_plate(plate)
-    return serialize_plate(plate)
+    return {"mode": "single", "plate": _plate_payload(plate), "assembly": None}
 
 
 @app.post("/api/upload")
-async def upload_dxf(file: UploadFile = File(...)) -> dict:
-    if not file.filename or not file.filename.lower().endswith(".dxf"):
-        raise HTTPException(status_code=400, detail="Please upload a valid .dxf file.")
+async def upload_cad(
+    file: UploadFile = File(...),
+    name_filter: str = Form(default=""),
+) -> dict:
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Missing filename.")
+    ext = Path(file.filename).suffix.lower()
     data = await file.read()
-    try:
-        plate = load_dxf_bytes(data, file.filename)
-    except Exception as exc:
-        raise HTTPException(status_code=422, detail=f"Failed to parse DXF: {exc}") from exc
-    _store_plate(plate)
-    return serialize_plate(plate)
+
+    if ext == ".dxf":
+        try:
+            plate = load_dxf_bytes(data, file.filename)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Failed to parse DXF: {exc}") from exc
+        _store_plate(plate)
+        return {"mode": "single", "plate": _plate_payload(plate), "assembly": None}
+
+    if ext in {".step", ".stp"}:
+        try:
+            extracted, asm_ctx = load_step_bytes(data, file.filename, name_filter=name_filter)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=501, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Failed to parse STEP: {exc}") from exc
+
+        _STEP_ASSEMBLIES[asm_ctx.id] = asm_ctx
+        plates_meta = []
+        for plate, sctx in extracted:
+            _store_plate(plate, sctx)
+            minx, miny, maxx, maxy = plate.outer.bounds
+            plates_meta.append(
+                {
+                    "id": plate.id,
+                    "name": plate.name,
+                    "width_mm": round(maxx - minx, 1),
+                    "height_mm": round(maxy - miny, 1),
+                    "thickness_mm": plate.thickness_mm,
+                    "holes_count": len(plate.holes),
+                }
+            )
+        first_plate = extracted[0][0]
+        return {
+            "mode": "assembly" if len(extracted) > 1 else "single",
+            "plate": _plate_payload(first_plate),
+            "assembly": {
+                "id": asm_ctx.id,
+                "filename": asm_ctx.filename,
+                "total_solids": len(asm_ctx.all_solids),
+                "plates": plates_meta,
+            },
+        }
+
+    raise HTTPException(status_code=400, detail="Unsupported file type. Upload a .dxf, .step, or .stp file.")
+
+
+@app.get("/api/plates/{plate_id}")
+def get_plate(plate_id: str) -> dict:
+    plate = _PLATES.get(plate_id)
+    if not plate:
+        raise HTTPException(status_code=404, detail="Plate not found.")
+    return _plate_payload(plate)
 
 
 @app.post("/api/plates/{plate_id}/preview")
@@ -142,6 +216,41 @@ def download_dxf(plate_id: str) -> Response:
         content=dxf_bytes,
         media_type="application/dxf",
         headers={"Content-Disposition": f'attachment; filename="{plate.name}_pocketed.dxf"'},
+    )
+
+
+@app.get("/api/plates/{plate_id}/export.step")
+def download_plate_step(plate_id: str) -> Response:
+    plate = _PLATES.get(plate_id)
+    sctx = _STEP_PLATES.get(plate_id)
+    res = _RESULTS.get(plate_id)
+    if not plate or not sctx or not res:
+        raise HTTPException(status_code=404, detail="Optimize a STEP plate before exporting 3D STEP.")
+    step_bytes = export_pocketed_plate_step(sctx, res.pockets)
+    return Response(
+        content=step_bytes,
+        media_type="application/step",
+        headers={"Content-Disposition": f'attachment; filename="{plate.name}_pocketed.step"'},
+    )
+
+
+@app.get("/api/assemblies/{assembly_id}/export.step")
+def download_assembly_step(assembly_id: str) -> Response:
+    asm = _STEP_ASSEMBLIES.get(assembly_id)
+    if not asm:
+        raise HTTPException(status_code=404, detail="STEP assembly not found.")
+    replacements = {}
+    for pid in asm.plate_ids:
+        if pid in _RESULTS and pid in _STEP_PLATES:
+            sctx = _STEP_PLATES[pid]
+            replacements[sctx.solid_index] = cut_pockets_on_solid(sctx, _RESULTS[pid].pockets)
+    if not replacements:
+        raise HTTPException(status_code=400, detail="Optimize at least one plate in the assembly first.")
+    step_bytes = export_pocketed_assembly_step(asm, replacements)
+    return Response(
+        content=step_bytes,
+        media_type="application/step",
+        headers={"Content-Disposition": f'attachment; filename="{asm.filename}_pocketed.step"'},
     )
 
 
