@@ -11,9 +11,7 @@ from scipy.sparse.linalg import splu
 
 def q4_stiffness(nu: float = 0.33) -> np.ndarray:
     """Matricea de rigiditate 8x8 Q4 unitară (E*t = 1, plane stress)."""
-    d_mat = (1.0 / (1.0 - nu**2)) * np.array(
-        [[1.0, nu, 0.0], [nu, 1.0, 0.0], [0.0, 0.0, (1.0 - nu) / 2.0]]
-    )
+    d_mat = (1.0 / (1.0 - nu**2)) * np.array([[1.0, nu, 0.0], [nu, 1.0, 0.0], [0.0, 0.0, (1.0 - nu) / 2.0]])
     gp = 1.0 / np.sqrt(3.0)
     ke = np.zeros((8, 8), dtype=np.float64)
     for xi in (-gp, gp):
@@ -32,9 +30,7 @@ def q4_stiffness(nu: float = 0.33) -> np.ndarray:
 
 def _q4_stress_matrix(nu: float = 0.33) -> np.ndarray:
     """Matricea D*B unitară (3x8) evaluată în centrul elementului Q4."""
-    d_mat = (1.0 / (1.0 - nu**2)) * np.array(
-        [[1.0, nu, 0.0], [nu, 1.0, 0.0], [0.0, 0.0, (1.0 - nu) / 2.0]]
-    )
+    d_mat = (1.0 / (1.0 - nu**2)) * np.array([[1.0, nu, 0.0], [nu, 1.0, 0.0], [0.0, 0.0, (1.0 - nu) / 2.0]])
     dn_dx = np.array([-0.5, 0.5, 0.5, -0.5])
     dn_dy = np.array([-0.5, -0.5, 0.5, 0.5])
     b_mat = np.zeros((3, 8), dtype=np.float64)

@@ -71,7 +71,10 @@ def _iter_named_solids(shape: Any, parent_name: str = "") -> list[tuple[str, Any
             return out
 
     solids = list(shape.solids())
-    return [((_clean_label(getattr(s, "label", "")) or cur_name or f"part_{i + 1}"), s) for i, s in enumerate(solids)]
+    return [
+        ((_clean_label(getattr(s, "label", "")) or cur_name or f"part_{i + 1}"), s)
+        for i, s in enumerate(solids)
+    ]
 
 
 def _raw_basis(normal: Any) -> tuple[Any, Any, Any]:
@@ -357,8 +360,7 @@ def cut_pockets_on_solid(ctx: StepPlateContext, pockets: list[Polygon]) -> Any:
         if len(coords) < 3:
             continue
         pts_3d = [
-            ctx.origin + ctx.x_dir * float(u) + ctx.y_dir * float(v) - ctx.cut_dir * 1.0
-            for u, v in coords
+            ctx.origin + ctx.x_dir * float(u) + ctx.y_dir * float(v) - ctx.cut_dir * 1.0 for u, v in coords
         ]
         edges = [Edge.make_line(pts_3d[i], pts_3d[(i + 1) % len(pts_3d)]) for i in range(len(pts_3d))]
         face = Face(Wire(edges))

@@ -111,8 +111,7 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
 
     fixed_holes = [h for h in plate.holes if cfg_by_id.get(h.id) and cfg_by_id[h.id].role == "fixed"]
     load_holes = [
-        h for h in plate.holes
-        if cfg_by_id.get(h.id) and cfg_by_id[h.id].role in ("load_omni", "load_dir")
+        h for h in plate.holes if cfg_by_id.get(h.id) and cfg_by_id[h.id].role in ("load_omni", "load_dir")
     ]
     if not fixed_holes:
         raise ValueError("Assign at least one 'Fixed' mounting hole.")
@@ -160,7 +159,9 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
     n1 = n0 + 1
     n2 = n0 + (nelx + 1) + 1
     n3 = n0 + (nelx + 1)
-    edof_act = np.column_stack([2 * n0, 2 * n0 + 1, 2 * n1, 2 * n1 + 1, 2 * n2, 2 * n2 + 1, 2 * n3, 2 * n3 + 1])
+    edof_act = np.column_stack(
+        [2 * n0, 2 * n0 + 1, 2 * n1, 2 * n1 + 1, 2 * n2, 2 * n2 + 1, 2 * n3, 2 * n3 + 1]
+    )
 
     ndof = 2 * (nelx + 1) * (nely + 1)
     used_dofs = np.unique(edof_act)
@@ -211,8 +212,10 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
             end_b = [hole for hole, c in zip(fixed_holes, coords) if c >= coords.max() - tol]
             end_ids = {hole.id for hole in end_a} | {hole.id for hole in end_b}
             mid_holes = [
-                hole for hole in plate.holes
-                if hole.id not in end_ids and (not cfg_by_id.get(hole.id) or cfg_by_id[hole.id].role != "ignore")
+                hole
+                for hole in plate.holes
+                if hole.id not in end_ids
+                and (not cfg_by_id.get(hole.id) or cfg_by_id[hole.id].role != "ignore")
             ]
             if end_a and end_b and mid_holes:
                 f_fix = []
@@ -244,8 +247,18 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
     # 4. Analiză FEA pe placa plină -> câmp de stres Von Mises care ghidează grosimea nervurilor
     _, vm_solid_act, _ = evaluate_plate_fea(
         np.ones(n_act, dtype=np.float64),
-        ke, ik, jk, ndof, edof_act, free_dofs, f_mat,
-        nu=mat.nu, e_mpa=mat.e_mpa, thickness_mm=t_mm, res_mm=res, compute_vm=True,
+        ke,
+        ik,
+        jk,
+        ndof,
+        edof_act,
+        free_dofs,
+        f_mat,
+        nu=mat.nu,
+        e_mpa=mat.e_mpa,
+        thickness_mm=t_mm,
+        res_mm=res,
+        compute_vm=True,
     )
     vm_solid_grid = np.zeros((nely, nelx), dtype=np.float64)
     if vm_solid_act is not None:
@@ -253,8 +266,18 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
         if frame_free is not None and f_frame_mat is not None:
             _, vm_fr_act, _ = evaluate_plate_fea(
                 np.ones(n_act, dtype=np.float64),
-                ke, ik, jk, ndof, edof_act, frame_free, f_frame_mat,
-                nu=mat.nu, e_mpa=mat.e_mpa, thickness_mm=t_mm, res_mm=res, compute_vm=True,
+                ke,
+                ik,
+                jk,
+                ndof,
+                edof_act,
+                frame_free,
+                f_frame_mat,
+                nu=mat.nu,
+                e_mpa=mat.e_mpa,
+                thickness_mm=t_mm,
+                res_mm=res,
+                compute_vm=True,
             )
             if vm_fr_act is not None:
                 vm_u = vm_u + 0.45 * (vm_fr_act / max(float(np.percentile(vm_fr_act, 95.0)), 1e-12))
@@ -300,13 +323,33 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
 
     c_solid, _, _ = evaluate_plate_fea(
         np.maximum(e_min, solid_frac.ravel()[act_flat]),
-        ke, ik, jk, ndof, edof_act, free_dofs, f_mat,
-        nu=mat.nu, e_mpa=mat.e_mpa, thickness_mm=t_mm, res_mm=res, compute_vm=False,
+        ke,
+        ik,
+        jk,
+        ndof,
+        edof_act,
+        free_dofs,
+        f_mat,
+        nu=mat.nu,
+        e_mpa=mat.e_mpa,
+        thickness_mm=t_mm,
+        res_mm=res,
+        compute_vm=False,
     )
     c_final, vm_act, max_disp_mm = evaluate_plate_fea(
         np.maximum(e_min, final_frac.ravel()[act_flat]),
-        ke, ik, jk, ndof, edof_act, free_dofs, f_mat,
-        nu=mat.nu, e_mpa=mat.e_mpa, thickness_mm=t_mm, res_mm=res, compute_vm=True,
+        ke,
+        ik,
+        jk,
+        ndof,
+        edof_act,
+        free_dofs,
+        f_mat,
+        nu=mat.nu,
+        e_mpa=mat.e_mpa,
+        thickness_mm=t_mm,
+        res_mm=res,
+        compute_vm=True,
     )
 
     stiffness_retained = float(np.clip(100.0 * c_solid / max(c_final, 1e-12), 0.0, 100.0))
