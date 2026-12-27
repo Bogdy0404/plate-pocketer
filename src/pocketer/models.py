@@ -8,6 +8,8 @@ from shapely.geometry import Polygon
 
 
 HoleRole = Literal["none", "fixed", "load_omni", "load_dir", "keepout", "ignore"]
+QualityLevel = Literal["fast", "balanced", "fine"]
+PocketStyle = Literal["polygonal", "organic"]
 
 
 @dataclass
@@ -28,6 +30,17 @@ class Plate2D:
     thickness_mm: float = 3.0
 
 
+@dataclass
+class OptimizationResult:
+    pockets: list[Polygon]
+    pockets_svg: str
+    final_mass_pct: float
+    mass_saved_pct: float
+    iterations: int
+    elapsed_s: float
+    grid_shape: tuple[int, int]
+
+
 class HoleConfig(BaseModel):
     id: int
     role: HoleRole = "none"
@@ -42,3 +55,10 @@ class PreviewRequest(BaseModel):
     endmill_diameter_mm: float = Field(default=3.175, ge=0.5, le=20.0)
     target_mass_pct: float = Field(default=40.0, ge=15.0, le=90.0)
     holes: list[HoleConfig] = Field(default_factory=list)
+
+
+class OptimizeRequest(PreviewRequest):
+    quality: QualityLevel = "balanced"
+    min_rib_mm: float = Field(default=4.0, ge=1.5, le=20.0)
+    pocket_style: PocketStyle = "polygonal"
+    frame_stiffness: bool = True

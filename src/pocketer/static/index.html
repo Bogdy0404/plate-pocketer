@@ -8,7 +8,7 @@
 </head>
 <body>
   <header>
-    <h1>Plate Pocketer <span style="color:var(--muted);font-weight:400;">v0.1</span></h1>
+    <h1>Plate Pocketer <span style="color:var(--muted);font-weight:400;">v0.2</span></h1>
     <span id="plateMeta" style="font-size:12px;color:var(--muted);"></span>
     <label class="btn">Încarcă .DXF <input id="dxfInput" type="file" accept=".dxf" hidden /></label>
     <button id="demoBtn">Placă Demo</button>
@@ -50,10 +50,30 @@
       <section>
         <h2>Parametri CNC & Optimizare</h2>
         <div class="card">
-          <div class="row"><span>Perete exterior: <b id="wallVal">5.0</b> mm</span><input id="wallMargin" type="range" min="2" max="15" step="0.5" value="5" /></div>
+          <div class="row"><span>Perete ext.: <b id="wallVal">5.0</b> mm</span><input id="wallMargin" type="range" min="2" max="15" step="0.5" value="5" /></div>
           <div class="row"><span>Guler găuri: <b id="bossVal">4.0</b> mm</span><input id="bossMargin" type="range" min="1" max="12" step="0.5" value="4" /></div>
+          <div class="row"><span>Nervură min.: <b id="ribVal">4.0</b> mm</span><input id="minRib" type="range" min="2" max="12" step="0.5" value="4" /></div>
           <div class="row"><span>Ø Freză CNC: <b id="toolVal">3.175</b> mm</span><input id="toolDiam" type="range" min="1.5" max="8" step="0.125" value="3.175" /></div>
-          <div class="row"><span>Masă păstrată: <b id="massVal">40</b>%</span><input id="targetMass" type="range" min="20" max="80" step="5" value="40" /></div>
+          <div class="row"><span>Masă păstrată: <b id="massVal">45</b>%</span><input id="targetMass" type="range" min="20" max="80" step="5" value="45" /></div>
+          <div class="row">
+            <span>Stil buzunare:</span>
+            <select id="pocketStyle">
+              <option value="polygonal" selected>Poligonal rotunjit (CNC)</option>
+              <option value="organic">Organic neted</option>
+            </select>
+          </div>
+          <div class="row">
+            <span>Rigiditate globală șasiu:</span>
+            <input id="frameStiff" type="checkbox" checked />
+          </div>
+          <div class="row">
+            <span>Rezoluție:</span>
+            <select id="quality">
+              <option value="fast">Rapidă (~1s)</option>
+              <option value="balanced" selected>Echilibrată (~2-4s)</option>
+              <option value="fine">Fină (~6-12s)</option>
+            </select>
+          </div>
           <div class="row" style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border);">
             <span>Keep-out curent:</span>
             <strong id="keepoutPct" style="color:var(--accent);">—</strong>
@@ -62,17 +82,15 @@
         <div id="warnBox" class="warn"></div>
       </section>
 
-      <section>
-        <div class="legend">
-          <span><i class="dot" style="background:#3b82f6"></i>Fixed</span>
-          <span><i class="dot" style="background:#ef4444"></i>Load (omni)</span>
-          <span><i class="dot" style="background:#f97316"></i>Load (dir)</span>
-          <span><i class="dot" style="background:#f59e0b"></i>Keep-out</span>
-          <span><i class="dot" style="background:#64748b"></i>Neatribuit</span>
-        </div>
+      <section id="resultSection" style="display:none;">
+        <h2>Rezultat Optimizare</h2>
+        <div class="card" id="resultStats" style="font-size:12px;line-height:1.5;"></div>
       </section>
 
-      <button id="exportCfgBtn" class="primary" style="margin-top:auto;">Verifică Config (gata pt SIMP)</button>
+      <div style="display:flex;flex-direction:column;gap:8px;margin-top:auto;">
+        <button id="optimizeBtn" class="primary">Optimizează Placa (SIMP)</button>
+        <button id="downloadBtn" style="display:none;">Descarcă .DXF Pocketat</button>
+      </div>
     </aside>
 
     <div id="viewport">

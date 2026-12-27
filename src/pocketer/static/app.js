@@ -4,6 +4,7 @@ const ROLE_COLORS = {
 };
 
 let plate = null;
+let pocketsSvg = "";
 let holeConfigs = new Map();
 let selectedIds = new Set();
 let viewBox = { x: 0, y: 0, w: 300, h: 120 };
@@ -28,6 +29,7 @@ async function uploadFile(file) {
 
 function setPlate(data) {
   plate = data;
+  pocketsSvg = "";
   holeConfigs = new Map(
     data.holes.map(h => [h.id, { id: h.id, role: "none", force_n: 500, angle_deg: 0, margin_mm: null }])
   );
@@ -36,6 +38,8 @@ function setPlate(data) {
     `${plate.name} • ${plate.width_mm} × ${plate.height_mm} mm • ${plate.holes.length} găuri`;
   document.getElementById("keepoutPct").textContent = `${plate.keepout_pct}%`;
   document.getElementById("warnBox").style.display = "none";
+  document.getElementById("resultSection").style.display = "none";
+  document.getElementById("downloadBtn").style.display = "none";
   fitView();
   renderGroups();
   renderSVG();
@@ -55,8 +59,7 @@ function fitView() {
     if (vw / vh < aspect) vw = vh * aspect;
     else vh = vw / aspect;
   }
-  const cx = (minx + maxx) / 2;
-  const cy = -(miny + maxy) / 2;
+  const cx = (minx + maxx) / 2, cy = -(miny + maxy) / 2;
   viewBox = { x: cx - vw / 2, y: cy - vh / 2, w: vw, h: vh };
   applyViewBox();
 }
@@ -93,14 +96,21 @@ function renderSVG() {
   };
 
   addEl("path", {
-    d: plate.plate_svg, fill: "#334155", "fill-rule": "evenodd",
+    d: plate.plate_svg, fill: "#475569", "fill-rule": "evenodd",
     stroke: "#cbd5e1", "stroke-width": 1.6, "vector-effect": "non-scaling-stroke",
   });
 
   addEl("path", {
     id: "keepoutLayer", d: plate.keepout_svg, fill: "#2563eb",
-    "fill-opacity": 0.5, "fill-rule": "evenodd", "pointer-events": "none",
+    "fill-opacity": pocketsSvg ? 0.22 : 0.45, "fill-rule": "evenodd", "pointer-events": "none",
   });
+
+  if (pocketsSvg) {
+    addEl("path", {
+      d: pocketsSvg, fill: "#0f172a", "fill-rule": "evenodd",
+      stroke: "#34d399", "stroke-width": 1.5, "vector-effect": "non-scaling-stroke", "pointer-events": "none",
+    });
+  }
 
   plate.holes.forEach(h => {
     const cfg = holeConfigs.get(h.id);
@@ -172,8 +182,12 @@ function buildPayload() {
   return {
     wall_margin_mm: parseFloat(document.getElementById("wallMargin").value),
     default_hole_margin_mm: parseFloat(document.getElementById("bossMargin").value),
+    min_rib_mm: parseFloat(document.getElementById("minRib").value),
     endmill_diameter_mm: parseFloat(document.getElementById("toolDiam").value),
     target_mass_pct: parseFloat(document.getElementById("targetMass").value),
+    quality: document.getElementById("quality").value,
+    pocket_style: document.getElementById("pocketStyle").value,
+    frame_stiffness: document.getElementById("frameStiff").checked,
     holes: [...holeConfigs.values()],
   };
 }
@@ -200,29 +214,52 @@ function schedulePreview() {
   }, 100);
 }
 
+async function runOptimization() {
+  if (!plate) return;
+  const btn = document.getElementById("optimizeBtn");
+  btn.disabled = true;
+  btn.textContent = "Se calculează FEA + SIMP...";
+  try {
+    const res = await fetch(`/api/plates/${plate.id}/optimize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(buildPayload()),
+    });
+    const data = await res.json();
+    if (!res.ok) { alert(data.detail || "Eroare la optimizare."); return; }
+    pocketsSvg = data.pockets_svg;
+    renderSVG();
+    document.getElementById("resultSection").style.display = "block";
+    document.getElementById("resultStats").innerHTML =
+      `Masă finală: <b style="color:#34d399">${data.final_mass_pct}%</b> (−${data.mass_saved_pct}% greutate)<br>` +
+      `Buzunare CNC: <b>${data.pockets_count}</b> • Grilă: ${data.grid_shape[0]}×${data.grid_shape[1]}<br>` +
+      `Convergență: ${data.iterations} iterații în <b>${data.elapsed_s}s</b>`;
+    document.getElementById("downloadBtn").style.display = "block";
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Optimizează Placa (SIMP)";
+  }
+}
+
 document.getElementById("demoBtn").onclick = loadDemo;
 document.getElementById("resetViewBtn").onclick = fitView;
+document.getElementById("optimizeBtn").onclick = runOptimization;
+document.getElementById("downloadBtn").onclick = () => {
+  if (plate) window.location.href = `/api/plates/${plate.id}/export.dxf`;
+};
 document.getElementById("dxfInput").onchange = e => e.target.files[0] && uploadFile(e.target.files[0]);
 ["holeRole", "holeForce", "holeAngle", "holeMargin"].forEach(id =>
   document.getElementById(id).addEventListener("change", updateSelectedHoles)
 );
-[["wallMargin", "wallVal"], ["bossMargin", "bossVal"], ["toolDiam", "toolVal"], ["targetMass", "massVal"]].forEach(
-  ([inId, outId]) => {
-    document.getElementById(inId).addEventListener("input", e => {
-      document.getElementById(outId).textContent = e.target.value;
-      schedulePreview();
-    });
-  }
-);
-
-document.getElementById("exportCfgBtn").onclick = () => {
-  const cfg = buildPayload();
-  const fixed = cfg.holes.filter(h => h.role === "fixed").length;
-  const loads = cfg.holes.filter(h => h.role === "load_omni" || h.role === "load_dir").length;
-  if (!fixed || !loads) { alert("Selectează cel puțin o gaură Fixed și una Bearing/Load."); return; }
-  console.log("Optimization payload:", cfg);
-  alert(`Config valid! ${fixed} prinderi Fixed, ${loads} puncte de sarcină — gata pentru SIMP.`);
-};
+[
+  ["wallMargin", "wallVal"], ["bossMargin", "bossVal"], ["minRib", "ribVal"],
+  ["toolDiam", "toolVal"], ["targetMass", "massVal"],
+].forEach(([inId, outId]) => {
+  document.getElementById(inId).addEventListener("input", e => {
+    document.getElementById(outId).textContent = e.target.value;
+    schedulePreview();
+  });
+});
 
 vp.addEventListener("dragover", e => { e.preventDefault(); vp.classList.add("drag-over"); });
 vp.addEventListener("dragleave", () => vp.classList.remove("drag-over"));
