@@ -6,9 +6,8 @@ from collections import defaultdict
 from pathlib import Path
 
 import ezdxf
-from ezdxf import path as ezdxf_path
 import numpy as np
-from shapely.geometry.base import BaseGeometry
+from ezdxf import path as ezdxf_path
 from shapely.geometry import (
     GeometryCollection,
     LineString,
@@ -16,6 +15,7 @@ from shapely.geometry import (
     Point,
     Polygon,
 )
+from shapely.geometry.base import BaseGeometry
 from shapely.ops import polygonize, unary_union
 
 from pocketer.models import HoleConfig, HoleGeometry, Plate2D
