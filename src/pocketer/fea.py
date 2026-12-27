@@ -10,7 +10,7 @@ from scipy.sparse.linalg import splu
 
 
 def q4_stiffness(nu: float = 0.33) -> np.ndarray:
-    """Matricea de rigiditate 8x8 Q4 (plane stress, E=1) prin cuadratură Gauss 2x2."""
+    """Matricea de rigiditate 8x8 Q4 unitară (E*t = 1, plane stress)."""
     d_mat = (1.0 / (1.0 - nu**2)) * np.array(
         [[1.0, nu, 0.0], [nu, 1.0, 0.0], [0.0, 0.0, (1.0 - nu) / 2.0]]
     )
@@ -31,7 +31,7 @@ def q4_stiffness(nu: float = 0.33) -> np.ndarray:
 
 
 def _q4_stress_matrix(nu: float = 0.33) -> np.ndarray:
-    """Matricea D*B (3x8) evaluată în centrul elementului Q4 (xi=0, eta=0)."""
+    """Matricea D*B unitară (3x8) evaluată în centrul elementului Q4."""
     d_mat = (1.0 / (1.0 - nu**2)) * np.array(
         [[1.0, nu, 0.0], [nu, 1.0, 0.0], [0.0, 0.0, (1.0 - nu) / 2.0]]
     )
@@ -55,33 +55,43 @@ def evaluate_plate_fea(
     edof_act: np.ndarray,
     free_dofs: np.ndarray,
     f_mat: np.ndarray,
+    nu: float = 0.33,
+    e_mpa: float = 68_900.0,
+    thickness_mm: float = 3.0,
+    res_mm: float = 1.0,
     compute_vm: bool = False,
-) -> tuple[float, np.ndarray | None]:
-    """Rezolvă FEA static liniar și returnează complianța totală + (opțional) Von Mises pe element."""
+) -> tuple[float, np.ndarray | None, float]:
+    """Rezolvă FEA static și returnează (complianță, Von Mises [MPa], deformare maximă [mm])."""
     sk = (e_act[:, None, None] * ke[None, :, :]).ravel()
     k_mat = coo_matrix((sk, (ik, jk)), shape=(ndof, ndof)).tocsc()
 
-    u_mat = np.zeros_like(f_mat)
-    u_mat[free_dofs, :] = splu(k_mat[free_dofs, :][:, free_dofs]).solve(f_mat[free_dofs, :])
-    compliance = float(np.sum(f_mat * u_mat))
+    u_unit = np.zeros_like(f_mat)
+    u_unit[free_dofs, :] = splu(k_mat[free_dofs, :][:, free_dofs]).solve(f_mat[free_dofs, :])
+    compliance = float(np.sum(f_mat * u_unit))
+
+    # Scalare fizică: u_phys [mm] = u_unit / (E [MPa] * t [mm])
+    ux = u_unit[0::2, :]
+    uy = u_unit[1::2, :]
+    max_disp_mm = float(np.max(np.hypot(ux, uy))) / max(e_mpa * thickness_mm, 1e-12)
 
     if not compute_vm:
-        return compliance, None
+        return compliance, None, max_disp_mm
 
-    s_mat = _q4_stress_matrix()
+    # Scalare fizică: sigma [MPa] = (D_unit * B_unit * u_unit) / (res [mm] * t [mm])
+    s_mat = _q4_stress_matrix(nu=nu)
+    stress_scale = 1.0 / max(res_mm * thickness_mm, 1e-12)
     vm_max = np.zeros(len(e_act), dtype=np.float64)
     for lc in range(f_mat.shape[1]):
-        ue = u_mat[edof_act, lc]
-        sig = (ue @ s_mat.T) * e_act[:, None]
+        ue = u_unit[edof_act, lc]
+        sig = (ue @ s_mat.T) * (e_act[:, None] * stress_scale)
         vm = np.sqrt(
             np.maximum(0.0, sig[:, 0] ** 2 - sig[:, 0] * sig[:, 1] + sig[:, 1] ** 2 + 3.0 * sig[:, 2] ** 2)
         )
         vm_max = np.maximum(vm_max, vm)
-    return compliance, vm_max
+    return compliance, vm_max, max_disp_mm
 
 
 def _encode_rgba_png(rgba: np.ndarray) -> str:
-    """Encoder PNG RGBA minimal în Python pur (zero dependențe externe)."""
     h, w, _ = rgba.shape
     raw = b"".join(b"\x00" + rgba[y].tobytes() for y in range(h))
 
@@ -99,19 +109,16 @@ def _encode_rgba_png(rgba: np.ndarray) -> str:
     return base64.b64encode(png).decode("ascii")
 
 
-def render_stress_heatmap(vm_grid: np.ndarray, material_mask: np.ndarray) -> str:
-    """Randează harta de tensiuni Von Mises normalizată (p98) ca PNG RGBA transparent (base64)."""
+def render_stress_heatmap(vm_grid: np.ndarray, material_mask: np.ndarray, vmax_mpa: float) -> str:
+    """Randează harta Von Mises [MPa] scalată la vmax_mpa ca PNG RGBA transparent."""
     nely, nelx = vm_grid.shape
     rgba = np.zeros((nely, nelx, 4), dtype=np.uint8)
-    vals = vm_grid[material_mask]
-    if vals.size == 0:
+    if not material_mask.any():
         return _encode_rgba_png(rgba)
 
-    hi = float(np.percentile(vals, 98.0))
-    hi = max(hi, float(vals.max()), 1e-12)
+    hi = max(float(vmax_mpa), 1e-6)
     t = np.clip(vm_grid / hi, 0.0, 1.0)
 
-    # Paletă FEA clasică: albastru -> cyan -> verde -> galben -> roșu
     stops = np.array([0.0, 0.25, 0.50, 0.75, 1.0])
     r = np.interp(t, stops, [30, 6, 34, 250, 239]).astype(np.uint8)
     g = np.interp(t, stops, [64, 182, 197, 204, 68]).astype(np.uint8)
@@ -121,6 +128,4 @@ def render_stress_heatmap(vm_grid: np.ndarray, material_mask: np.ndarray) -> str
     rgba[..., 1] = g
     rgba[..., 2] = b
     rgba[..., 3] = np.where(material_mask, 215, 0).astype(np.uint8)
-
-    # Inversăm vertical (rândul 0 al PNG-ului = Y maxim în CAD)
     return _encode_rgba_png(rgba[::-1, :, :])

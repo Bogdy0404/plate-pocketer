@@ -194,6 +194,7 @@ def serialize_plate(plate: Plate2D) -> dict:
         "bounds": {"minx": minx, "miny": miny, "maxx": maxx, "maxy": maxy},
         "width_mm": round(maxx - minx, 2),
         "height_mm": round(maxy - miny, 2),
+        "thickness_mm": plate.thickness_mm,
         "plate_svg": geom_to_svg_path(plate_shape),
         "keepout_svg": keepout_svg,
         "keepout_pct": keepout_pct,

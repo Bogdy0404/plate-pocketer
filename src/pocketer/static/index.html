@@ -8,7 +8,7 @@
 </head>
 <body>
   <header>
-    <h1>Plate Pocketer <span style="color:var(--muted);font-weight:400;">v0.3</span></h1>
+    <h1>Plate Pocketer <span style="color:var(--muted);font-weight:400;">v0.4</span></h1>
     <span id="plateMeta" style="font-size:12px;color:var(--muted);"></span>
     <button id="unitMmBtn" class="unit-btn active">mm</button>
     <button id="unitInBtn" class="unit-btn">in</button>
@@ -50,6 +50,32 @@
       </section>
 
       <section>
+        <h2>Material & Plate Thickness</h2>
+        <div class="card">
+          <div class="row">
+            <span>Material:</span>
+            <select id="materialId" style="max-width:190px;">
+              <option value="al_6061" selected>Aluminum 6061-T6</option>
+              <option value="al_7075">Aluminum 7075-T6</option>
+              <option value="al_5052">Aluminum 5052-H32</option>
+              <option value="carbon">Carbon Fiber (Quasi-Iso)</option>
+              <option value="polycarb">Polycarbonate (Lexan)</option>
+              <option value="delrin">Delrin (Acetal / POM)</option>
+              <option value="steel_304">Stainless Steel 304</option>
+            </select>
+          </div>
+          <div class="row"><span>Thickness: <b id="thickVal">3.0 mm</b></span><input id="thicknessMm" type="range" min="1.0" max="12.0" step="0.25" value="3.0" /></div>
+          <div class="chip-row" style="margin-bottom:0;">
+            <button class="chip thick-chip" data-thick="2.0">2 mm</button>
+            <button class="chip thick-chip" data-thick="3.0">3 mm</button>
+            <button class="chip thick-chip" data-thick="3.175">1/8"</button>
+            <button class="chip thick-chip" data-thick="5.0">5 mm</button>
+            <button class="chip thick-chip" data-thick="6.35">1/4"</button>
+          </div>
+        </div>
+      </section>
+
+      <section>
         <h2>CNC & Topology Parameters</h2>
         <div class="card">
           <div class="row"><span>Outer Wall: <b id="wallVal">5.0 mm</b></span><input id="wallMargin" type="range" min="2" max="15" step="0.5" value="5" /></div>
@@ -64,12 +90,14 @@
           </div>
           <div class="row"><span>Target Mass: <b id="massVal">45%</b></span><input id="targetMass" type="range" min="20" max="80" step="5" value="45" /></div>
           <div class="row">
-            <span>Pocket Style:</span>
-            <select id="pocketStyle">
-              <option value="polygonal" selected>Polygonal (CNC Clean)</option>
-              <option value="organic">Organic Smooth</option>
+            <span>Strategy:</span>
+            <select id="strategy">
+              <option value="truss" selected>Adaptive Truss (FEA)</option>
+              <option value="simp_poly">SIMP (Polygonal)</option>
+              <option value="simp_organic">SIMP (Organic)</option>
             </select>
           </div>
+          <div class="row" id="cellRow"><span>Max Span: <b id="cellVal">48.0 mm</b></span><input id="cellSize" type="range" min="22" max="90" step="2" value="48" /></div>
           <div class="row">
             <span>Global Frame Stiffness:</span>
             <input id="frameStiff" type="checkbox" checked />
@@ -94,24 +122,26 @@
         <h2>FEA Verification (Before vs. After)</h2>
         <div class="card">
           <div class="kpi-grid">
-            <div class="kpi"><span class="val" id="kpiMass" style="color:#34d399">—</span><span class="lbl">Weight Saved</span></div>
-            <div class="kpi"><span class="val" id="kpiStiff" style="color:#38bdf8">—</span><span class="lbl">Stiffness Kept</span></div>
-            <div class="kpi"><span class="val" id="kpiRatio" style="color:#facc15">—</span><span class="lbl">Stiffness / Weight</span></div>
-            <div class="kpi"><span class="val" id="kpiTime">—</span><span class="lbl">Pockets / Time</span></div>
+            <div class="kpi"><span class="val" id="kpiMass" style="color:#34d399">—</span><span class="lbl" id="kpiMassSub">Weight Saved</span></div>
+            <div class="kpi"><span class="val" id="kpiStress" style="color:#facc15">—</span><span class="lbl" id="kpiSfSub">Peak Stress / SF</span></div>
+            <div class="kpi"><span class="val" id="kpiDisp" style="color:#38bdf8">—</span><span class="lbl">Max Deflection</span></div>
+            <div class="kpi"><span class="val" id="kpiBuckle">—</span><span class="lbl">Buckling SF</span></div>
           </div>
+          <div id="buckleWarn" class="warn" style="margin:0 0 8px 0;"></div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:6px;" id="kpiFooter"></div>
           <div class="row">
             <span>Show Von Mises Stress:</span>
             <input id="showHeatmap" type="checkbox" checked />
           </div>
           <div id="cbarWrap">
             <div class="colorbar"></div>
-            <div class="cbar-labels"><span>Low Stress</span><span>Peak (p98)</span></div>
+            <div class="cbar-labels"><span>0 MPa</span><span id="cbarPeak">Peak MPa</span></div>
           </div>
         </div>
       </section>
 
       <div style="display:flex;flex-direction:column;gap:8px;margin-top:auto;">
-        <button id="optimizeBtn" class="primary">Optimize Plate (SIMP)</button>
+        <button id="optimizeBtn" class="primary">Optimize Plate</button>
         <button id="downloadBtn" class="success" style="display:none;">Download Pocketed .DXF</button>
       </div>
     </aside>

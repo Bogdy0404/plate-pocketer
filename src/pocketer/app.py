@@ -10,13 +10,14 @@ import uvicorn
 
 from pocketer.dxf_export import export_pocketed_dxf
 from pocketer.geometry import compute_keepout, create_demo_plate, load_dxf_bytes, serialize_plate
+from pocketer.materials import MATERIALS
 from pocketer.models import OptimizationResult, OptimizeRequest, Plate2D, PreviewRequest
 from pocketer.optimizer import optimize_plate
 
 STATIC_DIR = Path(__file__).parent / "static"
 MAX_CACHED_PLATES = 50
 
-app = FastAPI(title="Plate Pocketer", version="0.3.0")
+app = FastAPI(title="Plate Pocketer", version="0.4.0")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 _PLATES: OrderedDict[str, Plate2D] = OrderedDict()
 _RESULTS: dict[str, OptimizationResult] = {}
@@ -36,7 +37,21 @@ def index() -> FileResponse:
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "version": "0.3.0"}
+    return {"status": "ok", "version": "0.4.0"}
+
+
+@app.get("/api/materials")
+def list_materials() -> list[dict]:
+    return [
+        {
+            "id": m.id,
+            "name": m.name,
+            "density_g_cm3": m.density_g_cm3,
+            "e_mpa": m.e_mpa,
+            "yield_mpa": m.yield_mpa,
+        }
+        for m in MATERIALS.values()
+    ]
 
 
 @app.post("/api/demo")
@@ -96,8 +111,18 @@ def run_optimization(plate_id: str, req: OptimizeRequest) -> dict:
         "pockets_count": len(res.pockets),
         "final_mass_pct": res.final_mass_pct,
         "mass_saved_pct": res.mass_saved_pct,
+        "mass_before_g": res.mass_before_g,
+        "mass_after_g": res.mass_after_g,
+        "mass_saved_g": res.mass_saved_g,
         "stiffness_retained_pct": res.stiffness_retained_pct,
         "specific_stiffness_gain_pct": res.specific_stiffness_gain_pct,
+        "peak_stress_mpa": res.peak_stress_mpa,
+        "yield_mpa": res.yield_mpa,
+        "safety_factor": res.safety_factor,
+        "max_disp_mm": res.max_disp_mm,
+        "buckling_sf": res.buckling_sf,
+        "buckling_risk_ribs": res.buckling_risk_ribs,
+        "buckling_warning": res.buckling_warning,
         "heatmap_png_b64": res.heatmap_png_b64,
         "heatmap_bounds": list(res.heatmap_bounds),
         "iterations": res.iterations,

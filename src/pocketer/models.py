@@ -9,7 +9,7 @@ from shapely.geometry import Polygon
 
 HoleRole = Literal["none", "fixed", "load_omni", "load_dir", "keepout", "ignore"]
 QualityLevel = Literal["fast", "balanced", "fine"]
-PocketStyle = Literal["polygonal", "organic"]
+StrategyType = Literal["truss", "simp_poly", "simp_organic"]
 
 
 @dataclass
@@ -36,8 +36,18 @@ class OptimizationResult:
     pockets_svg: str
     final_mass_pct: float
     mass_saved_pct: float
+    mass_before_g: float
+    mass_after_g: float
+    mass_saved_g: float
     stiffness_retained_pct: float
     specific_stiffness_gain_pct: float
+    peak_stress_mpa: float
+    yield_mpa: float
+    safety_factor: float
+    max_disp_mm: float
+    buckling_sf: float
+    buckling_risk_ribs: int
+    buckling_warning: str | None
     heatmap_png_b64: str
     heatmap_bounds: tuple[float, float, float, float]
     iterations: int
@@ -58,11 +68,14 @@ class PreviewRequest(BaseModel):
     default_hole_margin_mm: float = Field(default=4.0, ge=0.0, le=50.0)
     endmill_diameter_mm: float = Field(default=3.175, ge=0.5, le=20.0)
     target_mass_pct: float = Field(default=45.0, ge=15.0, le=90.0)
+    thickness_mm: float = Field(default=3.0, ge=0.5, le=50.0)
+    material_id: str = "al_6061"
     holes: list[HoleConfig] = Field(default_factory=list)
 
 
 class OptimizeRequest(PreviewRequest):
     quality: QualityLevel = "balanced"
     min_rib_mm: float = Field(default=4.0, ge=1.5, le=20.0)
-    pocket_style: PocketStyle = "polygonal"
+    strategy: StrategyType = "truss"
+    cell_size_mm: float = Field(default=48.0, ge=18.0, le=120.0)
     frame_stiffness: bool = True

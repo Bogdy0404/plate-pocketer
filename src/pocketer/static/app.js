@@ -39,6 +39,7 @@ function setPlate(data, autoAssign = false) {
     data.holes.map(h => [h.id, { id: h.id, role: "none", force_n: 500, angle_deg: 0, margin_mm: null }])
   );
   selectedIds.clear();
+  if (data.thickness_mm) document.getElementById("thicknessMm").value = data.thickness_mm;
   if (autoAssign) autoAssignHoles(false);
   updateMetaAndSliders();
   document.getElementById("keepoutPct").textContent = `${plate.keepout_pct}%`;
@@ -77,10 +78,12 @@ function updateMetaAndSliders() {
     document.getElementById("plateMeta").textContent =
       `${plate.name} • ${fmtLen(plate.width_mm)} × ${fmtLen(plate.height_mm)} • ${plate.holes.length} holes`;
   }
+  document.getElementById("thickVal").textContent = fmtLen(parseFloat(document.getElementById("thicknessMm").value), 2);
   document.getElementById("wallVal").textContent = fmtLen(parseFloat(document.getElementById("wallMargin").value));
   document.getElementById("bossVal").textContent = fmtLen(parseFloat(document.getElementById("bossMargin").value));
   document.getElementById("ribVal").textContent = fmtLen(parseFloat(document.getElementById("minRib").value));
   document.getElementById("toolVal").textContent = fmtLen(parseFloat(document.getElementById("toolDiam").value), 3);
+  document.getElementById("cellVal").textContent = fmtLen(parseFloat(document.getElementById("cellSize").value));
   document.getElementById("massVal").textContent = `${document.getElementById("targetMass").value}%`;
   document.querySelectorAll(".u-lbl").forEach(el => { el.textContent = unit; });
 }
@@ -224,13 +227,16 @@ function updateSelectedHoles() {
 
 function buildPayload() {
   return {
+    thickness_mm: parseFloat(document.getElementById("thicknessMm").value),
+    material_id: document.getElementById("materialId").value,
     wall_margin_mm: parseFloat(document.getElementById("wallMargin").value),
     default_hole_margin_mm: parseFloat(document.getElementById("bossMargin").value),
     min_rib_mm: parseFloat(document.getElementById("minRib").value),
     endmill_diameter_mm: parseFloat(document.getElementById("toolDiam").value),
     target_mass_pct: parseFloat(document.getElementById("targetMass").value),
     quality: document.getElementById("quality").value,
-    pocket_style: document.getElementById("pocketStyle").value,
+    strategy: document.getElementById("strategy").value,
+    cell_size_mm: parseFloat(document.getElementById("cellSize").value),
     frame_stiffness: document.getElementById("frameStiff").checked,
     holes: [...holeConfigs.values()],
   };
@@ -259,7 +265,7 @@ function schedulePreview() {
 async function runOptimization() {
   if (!plate) return;
   const btn = document.getElementById("optimizeBtn");
-  btn.disabled = true; btn.textContent = "Running FEA + SIMP...";
+  btn.disabled = true; btn.textContent = "Running FEA...";
   try {
     const res = await fetch(`/api/plates/${plate.id}/optimize`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(buildPayload()),
@@ -269,14 +275,24 @@ async function runOptimization() {
     optResult = data;
     renderSVG();
     document.getElementById("resultSection").style.display = "block";
-    document.getElementById("kpiMass").textContent = `-${data.mass_saved_pct}%`;
-    document.getElementById("kpiStiff").textContent = `${data.stiffness_retained_pct}%`;
-    const sign = data.specific_stiffness_gain_pct >= 0 ? "+" : "";
-    document.getElementById("kpiRatio").textContent = `${sign}${data.specific_stiffness_gain_pct}%`;
-    document.getElementById("kpiTime").textContent = `${data.pockets_count} / ${data.elapsed_s}s`;
+    document.getElementById("kpiMass").textContent = `-${data.mass_saved_g} g`;
+    document.getElementById("kpiMassSub").textContent = `${data.mass_before_g}g → ${data.mass_after_g}g (-${data.mass_saved_pct}%)`;
+    const sfCol = data.safety_factor < 1.5 ? "#ef4444" : (data.safety_factor < 2.5 ? "#facc15" : "#34d399");
+    document.getElementById("kpiStress").style.color = sfCol;
+    document.getElementById("kpiStress").textContent = `${data.peak_stress_mpa} MPa`;
+    document.getElementById("kpiSfSub").textContent = `SF ${data.safety_factor}× (Yield ${data.yield_mpa} MPa)`;
+    document.getElementById("kpiDisp").textContent = unit === "in" ? `${(data.max_disp_mm / 25.4).toFixed(4)} in` : `${data.max_disp_mm} mm`;
+    const bCol = data.buckling_sf < 2.0 ? "#ef4444" : (data.buckling_sf < 4.0 ? "#facc15" : "#34d399");
+    document.getElementById("kpiBuckle").style.color = bCol;
+    document.getElementById("kpiBuckle").textContent = data.buckling_sf >= 99 ? ">99×" : `${data.buckling_sf}×`;
+    const bw = document.getElementById("buckleWarn");
+    bw.style.display = data.buckling_warning ? "block" : "none";
+    bw.textContent = data.buckling_warning || "";
+    document.getElementById("kpiFooter").textContent = `${data.pockets_count} pockets • ${data.elapsed_s}s • Stiffness kept: ${data.stiffness_retained_pct}%`;
+    document.getElementById("cbarPeak").textContent = `${data.peak_stress_mpa} MPa`;
     document.getElementById("downloadBtn").style.display = "block";
   } finally {
-    btn.disabled = false; btn.textContent = "Optimize Plate (SIMP)";
+    btn.disabled = false; btn.textContent = "Optimize Plate";
   }
 }
 
@@ -300,16 +316,22 @@ document.getElementById("showHeatmap").onchange = () => {
   renderSVG();
 };
 document.getElementById("dxfInput").onchange = e => e.target.files[0] && uploadFile(e.target.files[0]);
-document.querySelectorAll(".chip").forEach(btn => {
+document.querySelectorAll(".chip:not(.thick-chip)").forEach(btn => {
   btn.onclick = () => {
     document.getElementById("toolDiam").value = btn.dataset.tool;
     updateMetaAndSliders(); schedulePreview();
   };
 });
+document.querySelectorAll(".thick-chip").forEach(btn => {
+  btn.onclick = () => {
+    document.getElementById("thicknessMm").value = btn.dataset.thick;
+    updateMetaAndSliders();
+  };
+});
 ["holeRole", "holeForce", "holeAngle", "holeMargin"].forEach(id =>
   document.getElementById(id).addEventListener("change", updateSelectedHoles)
 );
-["wallMargin", "bossMargin", "minRib", "toolDiam", "targetMass"].forEach(id =>
+["thicknessMm", "wallMargin", "bossMargin", "minRib", "toolDiam", "cellSize", "targetMass"].forEach(id =>
   document.getElementById(id).addEventListener("input", () => { updateMetaAndSliders(); schedulePreview(); })
 );
 
@@ -341,5 +363,9 @@ window.addEventListener("mousemove", e => {
 });
 svg.addEventListener("click", () => { if (didPan) return; selectedIds.clear(); renderSVG(); syncInspector(); });
 window.addEventListener("resize", fitView);
+
+document.getElementById("strategy").onchange = () => {
+  document.getElementById("cellRow").style.display = document.getElementById("strategy").value === "truss" ? "flex" : "none";
+};
 
 loadDemo();
