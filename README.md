@@ -8,7 +8,9 @@
 
 Instead of cutting uniform pockets by eye, **Plate Pocketer** runs a 2D plane-stress Finite Element Analysis (FEA) on your plate, adapts rib thicknesses along real load paths, guarantees CNC-machinable corner radii for your endmill, and verifies the final geometry with real physical metrics (**grams saved, Von Mises stress in MPa, Safety Factor, max deflection, and Euler out-of-plane buckling**).
 
-![Plate Pocketer Preview](docs/preview.png)
+| Before (Raw Plate & Keep-Out) | After (FEA-Guided Pocketing & Von Mises Stress) |
+| :---: | :---: |
+| ![Before](docs/before.png) | ![After](docs/after.png) |
 
 ---
 
