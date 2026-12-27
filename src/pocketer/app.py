@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 import uvicorn
 
 from pocketer.geometry import compute_keepout, create_demo_plate, load_dxf_bytes, serialize_plate
 from pocketer.models import Plate2D, PreviewRequest
 
+STATIC_DIR = Path(__file__).parent / "static"
 MAX_CACHED_PLATES = 50
 
 app = FastAPI(title="Plate Pocketer", version="0.1.0")
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 _PLATES: OrderedDict[str, Plate2D] = OrderedDict()
 
 
@@ -18,6 +23,11 @@ def _store_plate(plate: Plate2D) -> None:
     _PLATES[plate.id] = plate
     while len(_PLATES) > MAX_CACHED_PLATES:
         _PLATES.popitem(last=False)
+
+
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(STATIC_DIR / "index.html")
 
 
 @app.get("/health")
