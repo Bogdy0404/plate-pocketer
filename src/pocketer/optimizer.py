@@ -11,31 +11,11 @@ from shapely import contains_xy, prepare
 from shapely.geometry import GeometryCollection, MultiPolygon, Polygon
 from shapely.ops import unary_union
 
+from pocketer.fea import evaluate_plate_fea, q4_stiffness, render_stress_heatmap
 from pocketer.geometry import geom_to_svg_path
 from pocketer.models import OptimizationResult, OptimizeRequest, Plate2D
 
 QUALITY_MAX_CELLS = {"fast": 100, "balanced": 140, "fine": 190}
-
-
-def _q4_stiffness(nu: float = 0.33) -> np.ndarray:
-    """Matricea de rigiditate 8x8 Q4 (plane stress, E=1) prin cuadratură Gauss 2x2."""
-    d_mat = (1.0 / (1.0 - nu**2)) * np.array(
-        [[1.0, nu, 0.0], [nu, 1.0, 0.0], [0.0, 0.0, (1.0 - nu) / 2.0]]
-    )
-    gp = 1.0 / np.sqrt(3.0)
-    ke = np.zeros((8, 8), dtype=np.float64)
-    for xi in (-gp, gp):
-        for eta in (-gp, gp):
-            dn_dx = 0.5 * np.array([-(1 - eta), (1 - eta), (1 + eta), -(1 + eta)])
-            dn_dy = 0.5 * np.array([-(1 - xi), -(1 + xi), (1 + xi), (1 - xi)])
-            b_mat = np.zeros((3, 8), dtype=np.float64)
-            for i in range(4):
-                b_mat[0, 2 * i] = dn_dx[i]
-                b_mat[1, 2 * i + 1] = dn_dy[i]
-                b_mat[2, 2 * i] = dn_dy[i]
-                b_mat[2, 2 * i + 1] = dn_dx[i]
-            ke += (b_mat.T @ d_mat @ b_mat) * 0.25
-    return ke
 
 
 def _build_regions(plate: Plate2D, req: OptimizeRequest) -> tuple[Polygon, Polygon, Polygon]:
@@ -92,17 +72,13 @@ def _extract_cnc_pockets(
     endmill_d: float,
     style: str,
 ) -> list[Polygon]:
-    """Extrage buzunare netede prin Marching Squares și aplică rotunjire CNC."""
     z = np.ones_like(x_phys, dtype=np.float64)
     z[active_design] = x_phys[active_design]
     z_pad = np.pad(z, 1, mode="constant", constant_values=1.0)
     cx_pad = np.concatenate([[cx[0] - res], cx, [cx[-1] + res]])
     cy_pad = np.concatenate([[cy[0] - res], cy, [cy[-1] + res]])
 
-    sigma = 1.35 if style == "organic" else 1.1
-    z_smooth = gaussian_filter(z_pad, sigma=sigma)
-
-    # Compensăm ușor pragul pentru materialul readăugat în colțurile rotunjite
+    z_smooth = gaussian_filter(z_pad, sigma=1.35 if style == "organic" else 1.1)
     q = float(np.clip(void_frac + 0.04, 0.05, 0.96))
     thr = float(np.clip(np.quantile(z_smooth[1:-1, 1:-1][active_design], q), 0.15, 0.85))
 
@@ -131,18 +107,18 @@ def _extract_cnc_pockets(
     r_fillet = max(r_tool + 0.6, 2.5)
 
     if style == "polygonal":
-        # 1. Curățăm proeminențele mici, apoi îndreptăm nervurile în segmente curate
         pre = raw_void.buffer(-r_tool, join_style="round", quad_segs=16).buffer(
             r_tool, join_style="round", quad_segs=16
         )
         simp_tol = max(1.8, res * 1.15)
-        straight_polys = []
-        for p in _extract_polygons(pre):
-            straight_polys.extend(_extract_polygons(p.simplify(simp_tol, preserve_topology=True)))
+        straight_polys = [
+            p2
+            for p in _extract_polygons(pre)
+            for p2 in _extract_polygons(p.simplify(simp_tol, preserve_topology=True))
+        ]
         if not straight_polys:
             return []
         shaped = unary_union(straight_polys).intersection(design_geom)
-        # 2. Rotunjim generos colțurile (aspect curat + frezare rapidă fără vibrații)
         cnc_void = shaped.buffer(-r_fillet, join_style="round", quad_segs=20).buffer(
             r_fillet, join_style="round", quad_segs=20
         )
@@ -151,7 +127,6 @@ def _extract_cnc_pockets(
             r_fillet, join_style="round", quad_segs=24
         )
 
-    # Intersecție strictă cu design_geom + garanție finală de rază minimă pt freză
     cnc_void = cnc_void.intersection(design_geom)
     cnc_void = cnc_void.buffer(-r_tool, join_style="round", quad_segs=20).buffer(
         r_tool, join_style="round", quad_segs=20
@@ -171,7 +146,7 @@ def _extract_cnc_pockets(
 
 
 def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
-    """Rulează optimizare topologică SIMP 2D (cu continuation + rigiditate globală) și extrage buzunare CNC."""
+    """Rulează SIMP 2D, extrage buzunare CNC și verifică rigiditatea + Von Mises pe rezultatul final."""
     t0 = time.perf_counter()
     cfg_by_id = {c.id: c for c in req.holes}
 
@@ -181,19 +156,19 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
         if cfg_by_id.get(h.id) and cfg_by_id[h.id].role in ("load_omni", "load_dir")
     ]
     if not fixed_holes:
-        raise ValueError("Selectează cel puțin o gaură cu rol 'Fixed'.")
+        raise ValueError("Assign at least one 'Fixed' mounting hole.")
     if not load_holes:
-        raise ValueError("Selectează cel puțin o gaură cu rol 'Bearing / Load' sau 'Forță direcțională'.")
+        raise ValueError("Assign at least one 'Bearing / Load' or 'Directional Load' hole.")
 
     plate_shape, keepout_geom, design_geom = _build_regions(plate, req)
     keepout_pct = 100.0 * keepout_geom.area / max(plate_shape.area, 1e-6)
     if keepout_pct >= req.target_mass_pct - 2.0:
         raise ValueError(
-            f"Keep-out ({keepout_pct:.1f}%) este prea mare pentru masa țintă ({req.target_mass_pct:.0f}%). "
-            "Scade marginile sau crește masa păstrată."
+            f"Keep-out area ({keepout_pct:.1f}%) exceeds target mass ({req.target_mass_pct:.0f}%). "
+            "Reduce margins or increase target mass."
         )
 
-    # 1. Grilă uniformă CENTRATĂ pe placă (garantează simetrie exactă)
+    # 1. Grilă uniformă centrată pe placă
     minx, miny, maxx, maxy = plate.outer.bounds
     w, h = maxx - minx, maxy - miny
     res = max(w, h) / QUALITY_MAX_CELLS[req.quality]
@@ -218,7 +193,7 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
     passive_solid = contains_xy(keepout_geom, ex_grid, ey_grid) & in_plate
     active_design = in_plate & ~passive_solid
     if not active_design.any():
-        raise ValueError("Nu există zonă optimizabilă în afara keep-out-ului.")
+        raise ValueError("No optimizable area outside keep-out zones.")
 
     # 2. Conectivitate noduri Q4
     ey_idx, ex_idx = np.nonzero(in_plate)
@@ -233,7 +208,6 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
     used_dofs = np.unique(edof_act)
     used_nodes = np.zeros((nelx + 1) * (nely + 1), dtype=bool)
     used_nodes[used_dofs[0::2] // 2] = True
-
     nx_grid, ny_grid = np.meshgrid(x0 + np.arange(nelx + 1) * res, y0 + np.arange(nely + 1) * res)
 
     # 3. Condiții la limită (user load cases)
@@ -270,9 +244,8 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
     f_mat = np.column_stack(load_cols)
     f_free = f_mat[free_dofs, :]
 
-    # 3b. Opțional: Rigiditate globală șasiu (încovoiere în 3 puncte + forfecare S, 100% simetric)
-    frame_free = None
-    f_frame_free = None
+    # 3b. Rigiditate globală șasiu (încovoiere + forfecare S)
+    frame_free, f_frame_free = None, None
     if req.frame_stiffness and len(fixed_holes) >= 3:
         use_x = w >= h
         coords = np.array([hole.cx if use_x else hole.cy for hole in fixed_holes])
@@ -291,14 +264,12 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
                 for hole in (*end_a, *end_b):
                     nodes = _ring_nodes(hole, nx_grid, ny_grid, used_nodes, res)
                     f_fix.extend([2 * nodes, 2 * nodes + 1])
-                frame_fixed = np.unique(np.concatenate(f_fix))
-                frame_free = np.setdiff1d(used_dofs, frame_fixed, assume_unique=True)
+                frame_free = np.setdiff1d(used_dofs, np.unique(np.concatenate(f_fix)), assume_unique=True)
 
                 col_bend = np.zeros(ndof, dtype=np.float64)
                 col_shear = np.zeros(ndof, dtype=np.float64)
                 mid_c = 0.5 * (coords.min() + coords.max())
                 t_off = 1 if use_x else 0
-
                 for hole in mid_holes:
                     nodes = _ring_nodes(hole, nx_grid, ny_grid, used_nodes, res)
                     wn = 1.0 / max(len(nodes), 1)
@@ -306,19 +277,15 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
                     hc = hole.cx if use_x else hole.cy
                     if abs(hc - mid_c) > 0.05 * span:
                         col_shear[2 * nodes + t_off] += (1.0 if hc < mid_c else -1.0) * wn
-
-                cols = [col_bend]
-                if np.linalg.norm(col_shear) > 1e-6:
-                    cols.append(col_shear)
+                cols = [col_bend] + ([col_shear] if np.linalg.norm(col_shear) > 1e-6 else [])
                 f_frame_free = np.column_stack(cols)[frame_free, :]
 
-    # 4. Filtru de densitate
+    # 4. Filtru de densitate + buclă SIMP cu continuation
     r_cells = max(1.6, (req.min_rib_mm * 0.8) / res)
     rad = int(np.ceil(r_cells))
     yy, xx = np.mgrid[-rad : rad + 1, -rad : rad + 1]
     kernel = np.maximum(0.0, r_cells - np.sqrt(xx**2 + yy**2))
     kernel /= kernel.sum()
-
     hs = convolve(in_plate.astype(np.float64), kernel, mode="constant", cval=0.0)
     hs_safe = np.where(in_plate & (hs > 1e-9), hs, 1.0)
 
@@ -328,23 +295,20 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
         out[~in_plate] = 0.0
         return out
 
-    # 5. Bucla SIMP cu continuation (p: 1.5 -> 2.2 -> 3.0)
-    ke = _q4_stiffness(nu=0.33)
+    ke = q4_stiffness(nu=0.33)
     ik = np.repeat(edof_act, 8, axis=1).ravel()
     jk = np.tile(edof_act, (1, 8)).ravel()
     act_flat = ey_idx * nelx + ex_idx
 
     volfrac = float(np.clip(req.target_mass_pct / 100.0, passive_solid.sum() / in_plate.sum() + 0.03, 0.95))
     e_min = 1e-6
-
     x = np.zeros((nely, nelx), dtype=np.float64)
     x[active_design] = volfrac
     x[passive_solid] = 1.0
     x_phys = apply_filter(x)
 
-    n_iters = 55
     it = 0
-    for it in range(1, n_iters + 1):
+    for it in range(1, 56):
         penal = 1.5 if it <= 12 else (2.2 if it <= 24 else 3.0)
         x_act = x_phys.ravel()[act_flat]
         e_act = e_min + (x_act**penal) * (1.0 - e_min)
@@ -353,7 +317,6 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
 
         u_mat = np.zeros_like(f_mat)
         u_mat[free_dofs, :] = splu(k_mat[free_dofs, :][:, free_dofs]).solve(f_free)
-
         ce = np.zeros(n_act, dtype=np.float64)
         for lc in range(f_mat.shape[1]):
             ue = u_mat[edof_act, lc]
@@ -370,7 +333,6 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
 
         dc = np.zeros((nely, nelx), dtype=np.float64)
         dc.ravel()[act_flat] = -penal * (1.0 - e_min) * (x_act ** (penal - 1.0)) * ce
-
         dc_filt = convolve((dc / hs_safe) * active_design, kernel, mode="constant", cval=0.0)
         dv_filt = convolve((1.0 / hs_safe) * active_design, kernel, mode="constant", cval=0.0)
 
@@ -382,8 +344,7 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
             cand = np.clip(x * np.sqrt(b_val), np.maximum(0.0, x - move), np.minimum(1.0, x + move))
             cand[passive_solid] = 1.0
             cand[~in_plate] = 0.0
-            cand_phys = apply_filter(cand)
-            if cand_phys[in_plate].mean() > volfrac:
+            if apply_filter(cand)[in_plate].mean() > volfrac:
                 l1 = lmid
             else:
                 l2 = lmid
@@ -395,7 +356,7 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
         if it >= 32 and change < 0.012:
             break
 
-    # 6. Extragere buzunare netede + rotunjire CNC
+    # 5. Extragere buzunare CNC
     void_frac = 1.0 - (volfrac * in_plate.sum() - passive_solid.sum()) / max(active_design.sum(), 1)
     pockets = _extract_cnc_pockets(
         x_phys=x_phys,
@@ -409,16 +370,44 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
         style=req.pocket_style,
     )
 
+    # 6. Verificare FEA reală: Placă plină (Baseline) vs. Placă finală pocketată + Von Mises
     pockets_union = unary_union(pockets) if pockets else Polygon()
     final_mass_pct = 100.0 * (plate_shape.area - pockets_union.area) / max(plate_shape.area, 1e-6)
-    elapsed = time.perf_counter() - t0
+
+    if pockets:
+        prepare(pockets_union)
+        in_pockets = contains_xy(pockets_union, ex_grid, ey_grid)
+    else:
+        in_pockets = np.zeros_like(in_plate)
+    kept_mask = (in_plate & ~in_pockets) | passive_solid
+
+    c_solid, _ = evaluate_plate_fea(
+        np.ones(n_act, dtype=np.float64), ke, ik, jk, ndof, edof_act, free_dofs, f_mat, compute_vm=False
+    )
+    e_final = np.where(kept_mask.ravel()[act_flat], 1.0, e_min)
+    c_final, vm_act = evaluate_plate_fea(
+        e_final, ke, ik, jk, ndof, edof_act, free_dofs, f_mat, compute_vm=True
+    )
+
+    stiffness_retained = float(np.clip(100.0 * c_solid / max(c_final, 1e-12), 0.0, 100.0))
+    specific_gain = ((stiffness_retained / max(final_mass_pct, 1.0)) - 1.0) * 100.0
+
+    vm_grid = np.zeros((nely, nelx), dtype=np.float64)
+    if vm_act is not None:
+        vm_grid.ravel()[act_flat] = vm_act
+    heatmap_b64 = render_stress_heatmap(vm_grid, kept_mask)
+    heatmap_bounds = (float(x0), float(y0), float(nelx * res), float(nely * res))
 
     return OptimizationResult(
         pockets=pockets,
         pockets_svg=geom_to_svg_path(pockets_union),
         final_mass_pct=round(final_mass_pct, 1),
         mass_saved_pct=round(100.0 - final_mass_pct, 1),
+        stiffness_retained_pct=round(stiffness_retained, 1),
+        specific_stiffness_gain_pct=round(specific_gain, 1),
+        heatmap_png_b64=heatmap_b64,
+        heatmap_bounds=heatmap_bounds,
         iterations=it,
-        elapsed_s=round(elapsed, 2),
+        elapsed_s=round(time.perf_counter() - t0, 2),
         grid_shape=(nelx, nely),
     )

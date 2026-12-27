@@ -16,7 +16,7 @@ from pocketer.optimizer import optimize_plate
 STATIC_DIR = Path(__file__).parent / "static"
 MAX_CACHED_PLATES = 50
 
-app = FastAPI(title="Plate Pocketer", version="0.1.0")
+app = FastAPI(title="Plate Pocketer", version="0.3.0")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 _PLATES: OrderedDict[str, Plate2D] = OrderedDict()
 _RESULTS: dict[str, OptimizationResult] = {}
@@ -36,7 +36,7 @@ def index() -> FileResponse:
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "version": "0.1.0"}
+    return {"status": "ok", "version": "0.3.0"}
 
 
 @app.post("/api/demo")
@@ -49,12 +49,12 @@ def load_demo() -> dict:
 @app.post("/api/upload")
 async def upload_dxf(file: UploadFile = File(...)) -> dict:
     if not file.filename or not file.filename.lower().endswith(".dxf"):
-        raise HTTPException(status_code=400, detail="Încarcă un fișier .dxf valid.")
+        raise HTTPException(status_code=400, detail="Please upload a valid .dxf file.")
     data = await file.read()
     try:
         plate = load_dxf_bytes(data, file.filename)
     except Exception as exc:
-        raise HTTPException(status_code=422, detail=f"Eroare la parsarea DXF: {exc}") from exc
+        raise HTTPException(status_code=422, detail=f"Failed to parse DXF: {exc}") from exc
     _store_plate(plate)
     return serialize_plate(plate)
 
@@ -63,7 +63,7 @@ async def upload_dxf(file: UploadFile = File(...)) -> dict:
 def preview_keepout(plate_id: str, req: PreviewRequest) -> dict:
     plate = _PLATES.get(plate_id)
     if not plate:
-        raise HTTPException(status_code=404, detail="Placa nu a fost găsită (reîncarcă fișierul).")
+        raise HTTPException(status_code=404, detail="Plate not found. Please reload the file.")
     keepout_svg, keepout_pct = compute_keepout(
         plate,
         wall_margin_mm=req.wall_margin_mm,
@@ -74,7 +74,7 @@ def preview_keepout(plate_id: str, req: PreviewRequest) -> dict:
         "keepout_svg": keepout_svg,
         "keepout_pct": keepout_pct,
         "warning": (
-            f"Keep-out ({keepout_pct}%) depășește masa țintă ({req.target_mass_pct}%)."
+            f"Keep-out ({keepout_pct}%) exceeds target mass ({req.target_mass_pct}%)."
             if keepout_pct >= req.target_mass_pct
             else None
         ),
@@ -85,7 +85,7 @@ def preview_keepout(plate_id: str, req: PreviewRequest) -> dict:
 def run_optimization(plate_id: str, req: OptimizeRequest) -> dict:
     plate = _PLATES.get(plate_id)
     if not plate:
-        raise HTTPException(status_code=404, detail="Placa nu a fost găsită (reîncarcă fișierul).")
+        raise HTTPException(status_code=404, detail="Plate not found. Please reload the file.")
     try:
         res = optimize_plate(plate, req)
     except ValueError as exc:
@@ -96,6 +96,10 @@ def run_optimization(plate_id: str, req: OptimizeRequest) -> dict:
         "pockets_count": len(res.pockets),
         "final_mass_pct": res.final_mass_pct,
         "mass_saved_pct": res.mass_saved_pct,
+        "stiffness_retained_pct": res.stiffness_retained_pct,
+        "specific_stiffness_gain_pct": res.specific_stiffness_gain_pct,
+        "heatmap_png_b64": res.heatmap_png_b64,
+        "heatmap_bounds": list(res.heatmap_bounds),
         "iterations": res.iterations,
         "elapsed_s": res.elapsed_s,
         "grid_shape": list(res.grid_shape),
@@ -107,7 +111,7 @@ def download_dxf(plate_id: str) -> Response:
     plate = _PLATES.get(plate_id)
     res = _RESULTS.get(plate_id)
     if not plate or not res:
-        raise HTTPException(status_code=404, detail="Rulează optimizarea înainte de export.")
+        raise HTTPException(status_code=404, detail="Run optimization before exporting.")
     dxf_bytes = export_pocketed_dxf(plate, res.pockets)
     return Response(
         content=dxf_bytes,

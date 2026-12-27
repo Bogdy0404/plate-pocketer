@@ -1,81 +1,89 @@
 <!DOCTYPE html>
-<html lang="ro">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Plate Pocketer — Structural CNC Pocketing</title>
+  <title>Plate Pocketer — FEA-Driven CNC Pocketing</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
   <header>
-    <h1>Plate Pocketer <span style="color:var(--muted);font-weight:400;">v0.2</span></h1>
+    <h1>Plate Pocketer <span style="color:var(--muted);font-weight:400;">v0.3</span></h1>
     <span id="plateMeta" style="font-size:12px;color:var(--muted);"></span>
-    <label class="btn">Încarcă .DXF <input id="dxfInput" type="file" accept=".dxf" hidden /></label>
-    <button id="demoBtn">Placă Demo</button>
+    <button id="unitMmBtn" class="unit-btn active">mm</button>
+    <button id="unitInBtn" class="unit-btn">in</button>
+    <label class="btn">Upload .DXF <input id="dxfInput" type="file" accept=".dxf" hidden /></label>
+    <button id="demoBtn">Demo Plate</button>
     <button id="resetViewBtn">Reset Zoom</button>
   </header>
 
   <main>
     <aside>
       <section>
-        <h2>Grupuri detectate (după Ø)</h2>
+        <h2>Hole Groups <button id="autoAssignBtn" style="padding:2px 7px;font-size:11px;">Auto-Assign</button></h2>
         <div id="groupsList" class="card"></div>
       </section>
 
       <section>
-        <h2>Selecție găuri (<span id="selCount">0</span>)</h2>
+        <h2>Selected Holes (<span id="selCount">0</span>)</h2>
         <div class="card">
           <div class="row">
-            <span>Rol:</span>
+            <span>Role:</span>
             <select id="holeRole" disabled>
-              <option value="none">Neatribuit</option>
-              <option value="fixed">Fixed (Prindere șasiu)</option>
-              <option value="load_omni">Bearing / Load (4 direcții)</option>
-              <option value="load_dir">Forță direcțională</option>
-              <option value="keepout">Keep-out (guler custom)</option>
-              <option value="ignore">Ignoră (trecere cablu)</option>
+              <option value="none">Unassigned</option>
+              <option value="fixed">Fixed (Mounting Bolt)</option>
+              <option value="load_omni">Bearing / Load (4-way)</option>
+              <option value="load_dir">Directional Load</option>
+              <option value="keepout">Keep-out (Custom Boss)</option>
+              <option value="ignore">Ignore (Pass-through)</option>
             </select>
           </div>
           <div id="loadControls" style="display:none;">
-            <div class="row"><span>Forță [N]:</span><input id="holeForce" type="number" value="500" min="10" step="50" style="width:85px" /></div>
-            <div class="row" id="angleRow"><span>Unghi [°]:</span><input id="holeAngle" type="number" value="0" step="15" style="width:85px" /></div>
+            <div class="row"><span>Force [N]:</span><input id="holeForce" type="number" value="500" min="10" step="50" style="width:85px" /></div>
+            <div class="row" id="angleRow"><span>Angle [deg]:</span><input id="holeAngle" type="number" value="0" step="15" style="width:85px" /></div>
           </div>
           <div class="row">
-            <span>Guler custom [mm]:</span>
+            <span>Boss Override (<span class="u-lbl">mm</span>):</span>
             <input id="holeMargin" type="number" placeholder="default" min="0" step="0.5" style="width:85px" disabled />
           </div>
         </div>
       </section>
 
       <section>
-        <h2>Parametri CNC & Optimizare</h2>
+        <h2>CNC & Topology Parameters</h2>
         <div class="card">
-          <div class="row"><span>Perete ext.: <b id="wallVal">5.0</b> mm</span><input id="wallMargin" type="range" min="2" max="15" step="0.5" value="5" /></div>
-          <div class="row"><span>Guler găuri: <b id="bossVal">4.0</b> mm</span><input id="bossMargin" type="range" min="1" max="12" step="0.5" value="4" /></div>
-          <div class="row"><span>Nervură min.: <b id="ribVal">4.0</b> mm</span><input id="minRib" type="range" min="2" max="12" step="0.5" value="4" /></div>
-          <div class="row"><span>Ø Freză CNC: <b id="toolVal">3.175</b> mm</span><input id="toolDiam" type="range" min="1.5" max="8" step="0.125" value="3.175" /></div>
-          <div class="row"><span>Masă păstrată: <b id="massVal">45</b>%</span><input id="targetMass" type="range" min="20" max="80" step="5" value="45" /></div>
+          <div class="row"><span>Outer Wall: <b id="wallVal">5.0 mm</b></span><input id="wallMargin" type="range" min="2" max="15" step="0.5" value="5" /></div>
+          <div class="row"><span>Hole Boss: <b id="bossVal">4.0 mm</b></span><input id="bossMargin" type="range" min="1" max="12" step="0.5" value="4" /></div>
+          <div class="row"><span>Min Rib: <b id="ribVal">4.0 mm</b></span><input id="minRib" type="range" min="2" max="12" step="0.5" value="4" /></div>
+          <div class="row"><span>Endmill Ø: <b id="toolVal">3.175 mm</b></span><input id="toolDiam" type="range" min="1.5" max="8" step="0.125" value="3.175" /></div>
+          <div class="chip-row">
+            <button class="chip" data-tool="3.0">3 mm</button>
+            <button class="chip" data-tool="3.175">1/8"</button>
+            <button class="chip" data-tool="4.0">4 mm</button>
+            <button class="chip" data-tool="6.35">1/4"</button>
+          </div>
+          <div class="row"><span>Target Mass: <b id="massVal">45%</b></span><input id="targetMass" type="range" min="20" max="80" step="5" value="45" /></div>
           <div class="row">
-            <span>Stil buzunare:</span>
+            <span>Pocket Style:</span>
             <select id="pocketStyle">
-              <option value="polygonal" selected>Poligonal rotunjit (CNC)</option>
-              <option value="organic">Organic neted</option>
+              <option value="polygonal" selected>Polygonal (CNC Clean)</option>
+              <option value="organic">Organic Smooth</option>
             </select>
           </div>
           <div class="row">
-            <span>Rigiditate globală șasiu:</span>
+            <span>Global Frame Stiffness:</span>
             <input id="frameStiff" type="checkbox" checked />
           </div>
           <div class="row">
-            <span>Rezoluție:</span>
+            <span>Mesh Quality:</span>
             <select id="quality">
-              <option value="fast">Rapidă (~1s)</option>
-              <option value="balanced" selected>Echilibrată (~2-4s)</option>
-              <option value="fine">Fină (~6-12s)</option>
+              <option value="fast">Fast (~1s)</option>
+              <option value="balanced" selected>Balanced (~2-4s)</option>
+              <option value="fine">Fine (~6-10s)</option>
             </select>
           </div>
           <div class="row" style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border);">
-            <span>Keep-out curent:</span>
+            <span>Current Keep-out:</span>
             <strong id="keepoutPct" style="color:var(--accent);">—</strong>
           </div>
         </div>
@@ -83,19 +91,34 @@
       </section>
 
       <section id="resultSection" style="display:none;">
-        <h2>Rezultat Optimizare</h2>
-        <div class="card" id="resultStats" style="font-size:12px;line-height:1.5;"></div>
+        <h2>FEA Verification (Before vs. After)</h2>
+        <div class="card">
+          <div class="kpi-grid">
+            <div class="kpi"><span class="val" id="kpiMass" style="color:#34d399">—</span><span class="lbl">Weight Saved</span></div>
+            <div class="kpi"><span class="val" id="kpiStiff" style="color:#38bdf8">—</span><span class="lbl">Stiffness Kept</span></div>
+            <div class="kpi"><span class="val" id="kpiRatio" style="color:#facc15">—</span><span class="lbl">Stiffness / Weight</span></div>
+            <div class="kpi"><span class="val" id="kpiTime">—</span><span class="lbl">Pockets / Time</span></div>
+          </div>
+          <div class="row">
+            <span>Show Von Mises Stress:</span>
+            <input id="showHeatmap" type="checkbox" checked />
+          </div>
+          <div id="cbarWrap">
+            <div class="colorbar"></div>
+            <div class="cbar-labels"><span>Low Stress</span><span>Peak (p98)</span></div>
+          </div>
+        </div>
       </section>
 
       <div style="display:flex;flex-direction:column;gap:8px;margin-top:auto;">
-        <button id="optimizeBtn" class="primary">Optimizează Placa (SIMP)</button>
-        <button id="downloadBtn" style="display:none;">Descarcă .DXF Pocketat</button>
+        <button id="optimizeBtn" class="primary">Optimize Plate (SIMP)</button>
+        <button id="downloadBtn" class="success" style="display:none;">Download Pocketed .DXF</button>
       </div>
     </aside>
 
     <div id="viewport">
       <svg id="canvas"></svg>
-      <div class="hud">Click = selectare • Shift+Click = multi-select • Scroll = zoom • Drag = pan • Trage un .DXF aici</div>
+      <div class="hud">Click = select • Shift+Click = multi-select • Scroll = zoom • Drag = pan • Drop any .DXF here</div>
     </div>
   </main>
 

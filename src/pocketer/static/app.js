@@ -4,7 +4,8 @@ const ROLE_COLORS = {
 };
 
 let plate = null;
-let pocketsSvg = "";
+let optResult = null;
+let unit = "mm";
 let holeConfigs = new Map();
 let selectedIds = new Set();
 let viewBox = { x: 0, y: 0, w: 300, h: 120 };
@@ -13,10 +14,14 @@ let previewTimer = null;
 
 const svg = document.getElementById("canvas");
 const vp = document.getElementById("viewport");
+const mmToUnit = mm => (unit === "in" ? mm / 25.4 : mm);
+const unitToMm = val => (unit === "in" ? val * 25.4 : val);
+const fmtLen = (mm, prec = 1) =>
+  unit === "in" ? `${(mm / 25.4).toFixed(3)} in` : `${mm.toFixed(prec)} mm`;
 
 async function loadDemo() {
   const res = await fetch("/api/demo", { method: "POST" });
-  setPlate(await res.json());
+  setPlate(await res.json(), true);
 }
 
 async function uploadFile(file) {
@@ -24,18 +29,18 @@ async function uploadFile(file) {
   fd.append("file", file);
   const res = await fetch("/api/upload", { method: "POST", body: fd });
   if (!res.ok) { alert((await res.json()).detail); return; }
-  setPlate(await res.json());
+  setPlate(await res.json(), false);
 }
 
-function setPlate(data) {
+function setPlate(data, autoAssign = false) {
   plate = data;
-  pocketsSvg = "";
+  optResult = null;
   holeConfigs = new Map(
     data.holes.map(h => [h.id, { id: h.id, role: "none", force_n: 500, angle_deg: 0, margin_mm: null }])
   );
   selectedIds.clear();
-  document.getElementById("plateMeta").textContent =
-    `${plate.name} • ${plate.width_mm} × ${plate.height_mm} mm • ${plate.holes.length} găuri`;
+  if (autoAssign) autoAssignHoles(false);
+  updateMetaAndSliders();
   document.getElementById("keepoutPct").textContent = `${plate.keepout_pct}%`;
   document.getElementById("warnBox").style.display = "none";
   document.getElementById("resultSection").style.display = "none";
@@ -45,6 +50,39 @@ function setPlate(data) {
   renderSVG();
   syncInspector();
   schedulePreview();
+}
+
+function autoAssignHoles(refresh = true) {
+  if (!plate || !plate.holes.length) return;
+  const groups = plate.diameter_groups;
+  if (groups.length >= 2) {
+    const maxD = groups[0].diameter_mm;
+    plate.holes.forEach(h => {
+      const isBearing = h.diameter_mm >= Math.max(9.5, maxD * 0.85);
+      holeConfigs.set(h.id, { id: h.id, role: isBearing ? "load_omni" : "fixed", force_n: 500, angle_deg: 0, margin_mm: null });
+    });
+  } else {
+    const cx = (plate.bounds.minx + plate.bounds.maxx) / 2;
+    const span = plate.bounds.maxx - plate.bounds.minx;
+    plate.holes.forEach(h => {
+      const isCenter = Math.abs(h.cx - cx) < span * 0.25;
+      holeConfigs.set(h.id, { id: h.id, role: isCenter ? "load_omni" : "fixed", force_n: 500, angle_deg: 0, margin_mm: null });
+    });
+  }
+  if (refresh) { renderSVG(); syncInspector(); schedulePreview(); }
+}
+
+function updateMetaAndSliders() {
+  if (plate) {
+    document.getElementById("plateMeta").textContent =
+      `${plate.name} • ${fmtLen(plate.width_mm)} × ${fmtLen(plate.height_mm)} • ${plate.holes.length} holes`;
+  }
+  document.getElementById("wallVal").textContent = fmtLen(parseFloat(document.getElementById("wallMargin").value));
+  document.getElementById("bossVal").textContent = fmtLen(parseFloat(document.getElementById("bossMargin").value));
+  document.getElementById("ribVal").textContent = fmtLen(parseFloat(document.getElementById("minRib").value));
+  document.getElementById("toolVal").textContent = fmtLen(parseFloat(document.getElementById("toolDiam").value), 3);
+  document.getElementById("massVal").textContent = `${document.getElementById("targetMass").value}%`;
+  document.querySelectorAll(".u-lbl").forEach(el => { el.textContent = unit; });
 }
 
 function fitView() {
@@ -59,8 +97,7 @@ function fitView() {
     if (vw / vh < aspect) vw = vh * aspect;
     else vh = vw / aspect;
   }
-  const cx = (minx + maxx) / 2, cy = -(miny + maxy) / 2;
-  viewBox = { x: cx - vw / 2, y: cy - vh / 2, w: vw, h: vh };
+  viewBox = { x: (minx + maxx) / 2 - vw / 2, y: -(miny + maxy) / 2 - vh / 2, w: vw, h: vh };
   applyViewBox();
 }
 
@@ -72,13 +109,13 @@ function renderGroups() {
   const box = document.getElementById("groupsList");
   box.innerHTML = "";
   if (!plate.diameter_groups.length) {
-    box.innerHTML = `<span style="font-size:12px;color:var(--muted);">Nicio gaură detectată.</span>`;
+    box.innerHTML = `<span style="font-size:12px;color:var(--muted);">No holes detected.</span>`;
     return;
   }
   plate.diameter_groups.forEach(g => {
     const btn = document.createElement("button");
     btn.className = "group-btn";
-    btn.innerHTML = `<span>Ø ${g.diameter_mm.toFixed(1)} mm</span><span class="badge">${g.count} buc</span>`;
+    btn.innerHTML = `<span>Ø ${fmtLen(g.diameter_mm)}</span><span class="badge">${g.count}×</span>`;
     btn.onclick = () => { selectedIds = new Set(g.hole_ids); renderSVG(); syncInspector(); };
     box.appendChild(btn);
   });
@@ -94,21 +131,33 @@ function renderSVG() {
     svg.appendChild(el);
     return el;
   };
+  const showHeat = optResult && document.getElementById("showHeatmap").checked;
 
   addEl("path", {
     d: plate.plate_svg, fill: "#475569", "fill-rule": "evenodd",
     stroke: "#cbd5e1", "stroke-width": 1.6, "vector-effect": "non-scaling-stroke",
   });
 
+  if (showHeat && optResult.heatmap_png_b64) {
+    const [x0, y0, w, h] = optResult.heatmap_bounds;
+    addEl("image", {
+      href: `data:image/png;base64,${optResult.heatmap_png_b64}`,
+      x: x0, y: -(y0 + h), width: w, height: h,
+      preserveAspectRatio: "none", "pointer-events": "none",
+    });
+  }
+
   addEl("path", {
     id: "keepoutLayer", d: plate.keepout_svg, fill: "#2563eb",
-    "fill-opacity": pocketsSvg ? 0.22 : 0.45, "fill-rule": "evenodd", "pointer-events": "none",
+    "fill-opacity": showHeat ? 0.0 : (optResult ? 0.2 : 0.45),
+    "fill-rule": "evenodd", "pointer-events": "none",
   });
 
-  if (pocketsSvg) {
+  if (optResult && optResult.pockets_svg) {
     addEl("path", {
-      d: pocketsSvg, fill: "#0f172a", "fill-rule": "evenodd",
-      stroke: "#34d399", "stroke-width": 1.5, "vector-effect": "non-scaling-stroke", "pointer-events": "none",
+      d: optResult.pockets_svg, fill: "#0f172a", "fill-rule": "evenodd",
+      stroke: showHeat ? "#f8fafc" : "#34d399", "stroke-width": 1.4,
+      "vector-effect": "non-scaling-stroke", "pointer-events": "none",
     });
   }
 
@@ -122,15 +171,13 @@ function renderSVG() {
       class: `hole-path ${selectedIds.has(h.id) ? "hole-selected" : ""}`,
     });
     const title = document.createElementNS(ns, "title");
-    title.textContent = `Gaură #${h.id} • Ø ${h.diameter_mm} mm • rol: ${cfg.role}`;
+    title.textContent = `Hole #${h.id} • Ø ${fmtLen(h.diameter_mm)} • role: ${cfg.role}`;
     path.appendChild(title);
-
     path.addEventListener("click", ev => {
       ev.stopPropagation();
       if (ev.shiftKey) selectedIds.has(h.id) ? selectedIds.delete(h.id) : selectedIds.add(h.id);
       else selectedIds = new Set([h.id]);
-      renderSVG();
-      syncInspector();
+      renderSVG(); syncInspector();
     });
 
     if (cfg.role === "load_omni" || cfg.role === "load_dir") {
@@ -152,17 +199,16 @@ function syncInspector() {
   document.getElementById("selCount").textContent = count;
   const roleEl = document.getElementById("holeRole");
   const marginEl = document.getElementById("holeMargin");
-  const loadCtrl = document.getElementById("loadControls");
   roleEl.disabled = count === 0;
   marginEl.disabled = count === 0;
-  if (count === 0) { loadCtrl.style.display = "none"; return; }
+  if (count === 0) { document.getElementById("loadControls").style.display = "none"; return; }
 
   const first = holeConfigs.get([...selectedIds][0]);
   roleEl.value = first.role;
-  marginEl.value = first.margin_mm ?? "";
+  marginEl.value = first.margin_mm === null ? "" : mmToUnit(first.margin_mm).toFixed(unit === "in" ? 3 : 1);
   document.getElementById("holeForce").value = first.force_n;
   document.getElementById("holeAngle").value = first.angle_deg;
-  loadCtrl.style.display = (first.role === "load_omni" || first.role === "load_dir") ? "block" : "none";
+  document.getElementById("loadControls").style.display = (first.role === "load_omni" || first.role === "load_dir") ? "block" : "none";
   document.getElementById("angleRow").style.display = first.role === "load_dir" ? "flex" : "none";
 }
 
@@ -170,12 +216,10 @@ function updateSelectedHoles() {
   const role = document.getElementById("holeRole").value;
   const force = parseFloat(document.getElementById("holeForce").value) || 500;
   const angle = parseFloat(document.getElementById("holeAngle").value) || 0;
-  const marginRaw = document.getElementById("holeMargin").value;
-  const margin = marginRaw === "" ? null : parseFloat(marginRaw);
+  const rawM = document.getElementById("holeMargin").value;
+  const margin = rawM === "" ? null : unitToMm(parseFloat(rawM));
   selectedIds.forEach(id => holeConfigs.set(id, { id, role, force_n: force, angle_deg: angle, margin_mm: margin }));
-  syncInspector();
-  renderSVG();
-  schedulePreview();
+  syncInspector(); renderSVG(); schedulePreview();
 }
 
 function buildPayload() {
@@ -197,9 +241,7 @@ function schedulePreview() {
   previewTimer = setTimeout(async () => {
     if (!plate) return;
     const res = await fetch(`/api/plates/${plate.id}/preview`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(buildPayload()),
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(buildPayload()),
     });
     if (!res.ok) return;
     const data = await res.json();
@@ -217,54 +259,63 @@ function schedulePreview() {
 async function runOptimization() {
   if (!plate) return;
   const btn = document.getElementById("optimizeBtn");
-  btn.disabled = true;
-  btn.textContent = "Se calculează FEA + SIMP...";
+  btn.disabled = true; btn.textContent = "Running FEA + SIMP...";
   try {
     const res = await fetch(`/api/plates/${plate.id}/optimize`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(buildPayload()),
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(buildPayload()),
     });
     const data = await res.json();
-    if (!res.ok) { alert(data.detail || "Eroare la optimizare."); return; }
-    pocketsSvg = data.pockets_svg;
+    if (!res.ok) { alert(data.detail || "Optimization failed."); return; }
+    optResult = data;
     renderSVG();
     document.getElementById("resultSection").style.display = "block";
-    document.getElementById("resultStats").innerHTML =
-      `Masă finală: <b style="color:#34d399">${data.final_mass_pct}%</b> (−${data.mass_saved_pct}% greutate)<br>` +
-      `Buzunare CNC: <b>${data.pockets_count}</b> • Grilă: ${data.grid_shape[0]}×${data.grid_shape[1]}<br>` +
-      `Convergență: ${data.iterations} iterații în <b>${data.elapsed_s}s</b>`;
+    document.getElementById("kpiMass").textContent = `-${data.mass_saved_pct}%`;
+    document.getElementById("kpiStiff").textContent = `${data.stiffness_retained_pct}%`;
+    const sign = data.specific_stiffness_gain_pct >= 0 ? "+" : "";
+    document.getElementById("kpiRatio").textContent = `${sign}${data.specific_stiffness_gain_pct}%`;
+    document.getElementById("kpiTime").textContent = `${data.pockets_count} / ${data.elapsed_s}s`;
     document.getElementById("downloadBtn").style.display = "block";
   } finally {
-    btn.disabled = false;
-    btn.textContent = "Optimizează Placa (SIMP)";
+    btn.disabled = false; btn.textContent = "Optimize Plate (SIMP)";
   }
 }
 
+function setUnit(u) {
+  unit = u;
+  document.getElementById("unitMmBtn").classList.toggle("active", u === "mm");
+  document.getElementById("unitInBtn").classList.toggle("active", u === "in");
+  updateMetaAndSliders();
+  if (plate) { renderGroups(); renderSVG(); syncInspector(); }
+}
+
+document.getElementById("unitMmBtn").onclick = () => setUnit("mm");
+document.getElementById("unitInBtn").onclick = () => setUnit("in");
 document.getElementById("demoBtn").onclick = loadDemo;
+document.getElementById("autoAssignBtn").onclick = () => autoAssignHoles(true);
 document.getElementById("resetViewBtn").onclick = fitView;
 document.getElementById("optimizeBtn").onclick = runOptimization;
-document.getElementById("downloadBtn").onclick = () => {
-  if (plate) window.location.href = `/api/plates/${plate.id}/export.dxf`;
+document.getElementById("downloadBtn").onclick = () => plate && (window.location.href = `/api/plates/${plate.id}/export.dxf`);
+document.getElementById("showHeatmap").onchange = () => {
+  document.getElementById("cbarWrap").style.display = document.getElementById("showHeatmap").checked ? "block" : "none";
+  renderSVG();
 };
 document.getElementById("dxfInput").onchange = e => e.target.files[0] && uploadFile(e.target.files[0]);
+document.querySelectorAll(".chip").forEach(btn => {
+  btn.onclick = () => {
+    document.getElementById("toolDiam").value = btn.dataset.tool;
+    updateMetaAndSliders(); schedulePreview();
+  };
+});
 ["holeRole", "holeForce", "holeAngle", "holeMargin"].forEach(id =>
   document.getElementById(id).addEventListener("change", updateSelectedHoles)
 );
-[
-  ["wallMargin", "wallVal"], ["bossMargin", "bossVal"], ["minRib", "ribVal"],
-  ["toolDiam", "toolVal"], ["targetMass", "massVal"],
-].forEach(([inId, outId]) => {
-  document.getElementById(inId).addEventListener("input", e => {
-    document.getElementById(outId).textContent = e.target.value;
-    schedulePreview();
-  });
-});
+["wallMargin", "bossMargin", "minRib", "toolDiam", "targetMass"].forEach(id =>
+  document.getElementById(id).addEventListener("input", () => { updateMetaAndSliders(); schedulePreview(); })
+);
 
 vp.addEventListener("dragover", e => { e.preventDefault(); vp.classList.add("drag-over"); });
 vp.addEventListener("dragleave", () => vp.classList.remove("drag-over"));
 vp.addEventListener("drop", e => { e.preventDefault(); vp.classList.remove("drag-over"); if (e.dataTransfer.files[0]) uploadFile(e.dataTransfer.files[0]); });
-
 vp.addEventListener("wheel", e => {
   e.preventDefault();
   const scale = e.deltaY > 0 ? 1.12 : 0.89;
@@ -276,7 +327,6 @@ vp.addEventListener("wheel", e => {
   viewBox.y = my - ((e.clientY - rect.top) / rect.height) * viewBox.h;
   applyViewBox();
 }, { passive: false });
-
 vp.addEventListener("mousedown", e => { isPanning = true; didPan = false; panStart = { x: e.clientX, y: e.clientY }; });
 window.addEventListener("mouseup", () => { isPanning = false; });
 window.addEventListener("mousemove", e => {

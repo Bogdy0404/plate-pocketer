@@ -36,6 +36,10 @@ class OptimizationResult:
     pockets_svg: str
     final_mass_pct: float
     mass_saved_pct: float
+    stiffness_retained_pct: float
+    specific_stiffness_gain_pct: float
+    heatmap_png_b64: str
+    heatmap_bounds: tuple[float, float, float, float]
     iterations: int
     elapsed_s: float
     grid_shape: tuple[int, int]
@@ -53,7 +57,7 @@ class PreviewRequest(BaseModel):
     wall_margin_mm: float = Field(default=5.0, ge=0.5, le=50.0)
     default_hole_margin_mm: float = Field(default=4.0, ge=0.0, le=50.0)
     endmill_diameter_mm: float = Field(default=3.175, ge=0.5, le=20.0)
-    target_mass_pct: float = Field(default=40.0, ge=15.0, le=90.0)
+    target_mass_pct: float = Field(default=45.0, ge=15.0, le=90.0)
     holes: list[HoleConfig] = Field(default_factory=list)
 
 
