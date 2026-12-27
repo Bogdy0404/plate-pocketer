@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "plate-pocketer"
+version = "0.1.0"
+description = "Structural-analysis driven automatic pocketing for CNC robot plates"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "python-multipart>=0.0.12",
+    "pydantic>=2.9",
+]
+
+[project.scripts]
+pocketer = "pocketer.app:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pocketer"]
