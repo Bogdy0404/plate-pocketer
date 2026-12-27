@@ -14,6 +14,10 @@ dependencies = [
     "uvicorn[standard]>=0.32",
     "python-multipart>=0.0.12",
     "pydantic>=2.9",
+    "numpy>=2.4.6",
+    "scipy>=1.17.1",
+    "shapely>=2.2.0",
+    "ezdxf>=1.4.5",
 ]
 
 [project.scripts]
@@ -21,3 +25,9 @@ pocketer = "pocketer.app:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/pocketer"]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pytest>=9.2.0",
+]
