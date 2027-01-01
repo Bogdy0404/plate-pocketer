@@ -245,7 +245,6 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
 
     # 2. Conectivitate Q4
     ey_idx, ex_idx = np.nonzero(in_plate)
-    n_act = len(ey_idx)
     n0 = ey_idx * (nelx + 1) + ex_idx
     n1 = n0 + 1
     n2 = n0 + (nelx + 1) + 1
