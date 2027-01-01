@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Plate Pocketer — FEA-Driven CNC Pocketing</title>
-  <link rel="stylesheet" href="/static/style.css?v=7" />
+  <link rel="stylesheet" href="/static/style.css?v=9" />
 </head>
 <body>
   <header>
@@ -40,8 +40,9 @@
             <span>Role:</span>
             <select id="holeRole" disabled>
               <option value="none">Unassigned</option>
-              <option value="fixed">Fixed (Mounting Bolt)</option>
-              <option value="load_omni">Bearing / Load (4-way)</option>
+              <option value="fixed">Fixed (Frame Mount)</option>
+            <option value="mount_load">Loaded Bolt / Mount (4-way)</option>
+              <option value="load_omni">Bearing / Shaft Load (4-way)</option>
               <option value="load_dir">Directional Load</option>
               <option value="keepout">Keep-out (Custom Boss)</option>
               <option value="ignore">Ignore (Pass-through)</option>
@@ -100,8 +101,8 @@
           <div class="row">
             <span>Goal:</span>
             <select id="optGoal" style="max-width:175px;">
-              <option value="target_mass" selected>Target Mass (%)</option>
-              <option value="min_sf">Min Mass → Target SF</option>
+              <option value="target_mass">Target Mass (%)</option>
+              <option value="min_sf" selected>Min Mass → Target SF</option>
             </select>
           </div>
           <div class="row" id="targetMassRow"><span>Target Mass: <b id="massVal">45%</b></span><input id="targetMass" type="range" min="20" max="80" step="5" value="45" /></div>
@@ -181,6 +182,6 @@
     </div>
   </main>
 
-  <script src="/static/app.js?v=8"></script>
+  <script src="/static/app.js?v=11"></script>
 </body>
 </html>

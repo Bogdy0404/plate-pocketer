@@ -127,16 +127,15 @@ def _check_z_bending(
 
     for h in plate.holes:
         cfg = cfg_by_id.get(h.id)
-        if not cfg or cfg.role not in ("fixed", "load_omni", "load_dir"):
+        if not cfg or cfg.role not in ("fixed", "load_omni", "load_dir", "mount_load"):
             continue
         margin = cfg.margin_mm if cfg.margin_mm is not None else req.default_hole_margin_mm
-        # Găurile deja lipite de peretele exterior sunt susținute direct de contur
         if outer_wall.intersects(h.polygon.buffer(margin + 1.5)):
             continue
 
         pt = Point(h.cx, h.cy)
         reach = h.radius_eq + margin + 6.0
-        connected: list[tuple[float, float, float]] = []  # (eff_len, width, angle)
+        connected: list[tuple[float, float, float]] = []
 
         for p1, p2, w_rib, seg in rib_segs:
             if seg.distance(pt) > reach:
@@ -149,17 +148,14 @@ def _check_z_bending(
             connected.append((span, max(w_rib, 1.5), ang))
 
         if not connected:
-            # Fallback dacă gaura nu are nervuri directe în listă (ex. izogrid)
             span_fb = max(min(float(plate.outer.exterior.distance(pt)), req.cell_size_mm), 10.0)
             connected = [(span_fb, req.min_rib_mm, 0.0), (span_fb, req.min_rib_mm, np.pi)]
 
-        # Distribuția forței laterale F_z proporțional cu rigiditatea la încovoiere k_z ~ w / L^3
         ks = np.array([w / (L**3) for L, w, _ in connected], dtype=np.float64)
         k_sum = float(np.sum(ks))
         if k_sum <= 1e-12:
             continue
 
-        # Verificăm distribuția unghiulară: sprijin doar pe o parte => consolă (c_m = 1.0), altfel 0.5
         angs = sorted(a for _, _, a in connected)
         if len(angs) <= 1:
             c_m = 1.0
@@ -198,7 +194,9 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
 
     fixed_holes = [h for h in plate.holes if cfg_by_id.get(h.id) and cfg_by_id[h.id].role == "fixed"]
     load_holes = [
-        h for h in plate.holes if cfg_by_id.get(h.id) and cfg_by_id[h.id].role in ("load_omni", "load_dir")
+        h
+        for h in plate.holes
+        if cfg_by_id.get(h.id) and cfg_by_id[h.id].role in ("load_omni", "load_dir", "mount_load")
     ]
     if not fixed_holes:
         raise ValueError("Assign at least one 'Fixed' mounting hole.")
@@ -274,7 +272,7 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
         cfg = cfg_by_id[hole.id]
         nodes = _ring_nodes(hole, nx_grid, ny_grid, used_nodes, res)
         f_per_node = cfg.force_n / max(len(nodes), 1)
-        if cfg.role == "load_omni":
+        if cfg.role in ("load_omni", "mount_load"):
             for deg in (0.0, 45.0, 90.0, 135.0):
                 col = np.zeros(ndof, dtype=np.float64)
                 rad = np.deg2rad(deg)
@@ -338,7 +336,7 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
     act_flat = ey_idx * nelx + ex_idx
     e_min = 1e-6
 
-    # 4. Referință FEA pe placa plină (caz principal + șasiu fizic)
+    # 4. Referință FEA pe placa plină (caz principal + perimetru)
     solid_frac = _cell_material_fraction(plate_shape, cx, cy, res)
     e_solid = np.maximum(e_min, solid_frac.ravel()[act_flat])
     c_solid, vm_solid_act, _ = evaluate_plate_fea(
@@ -544,8 +542,11 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
                     buckling_sf / req.min_buckling_sf,
                     (z_sf / req.min_safety_factor) if req.lateral_load_n > 0.0 else 99.9,
                 )
-                quality = (stiffness_retained / 100.0) * 0.45 + min(eff_sf, 20.0) / 20.0 * 0.55
-                key = (1 if feas else 0, quality if feas else margin)
+                if feas:
+                    stiff_ok = 1 if stiffness_retained >= 18.0 else 0
+                    key = (1, stiff_ok, -round(final_mass_pct, 1), stiffness_retained)
+                else:
+                    key = (0, 0, margin, stiffness_retained)
             else:
                 key = ((stiffness_retained / 100.0) * 0.45 + min(eff_sf, 20.0) / 20.0 * 0.55,)
 
@@ -556,12 +557,12 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
             if it < n_passes and vals.size > 0:
                 norm_scale = max(float(np.percentile(vals, 95.0)), 1e-6)
                 vm_cur_norm = np.clip(vm_grid / norm_scale, 0.0, 2.0)
-                # Injectează local și semnalul de încovoiere pe Z pentru șuruburile interioare solicitate
                 if z_hot_holes and req.lateral_load_n > 0.0:
-                    rad_z = max(req.cell_size_mm * 0.45, 16.0)
+                    z_limit_mpa = mat.yield_mpa / max(req.min_safety_factor * 1.5, 3.0)
+                    rad_z = max(req.cell_size_mm * 0.35, 14.0)
                     for hx, hy, h_sigma in z_hot_holes:
-                        weight = min(1.5, h_sigma / max(norm_scale, 5.0))
-                        if weight > 0.25:
+                        if h_sigma > z_limit_mpa:
+                            weight = min(1.2, h_sigma / z_limit_mpa)
                             dist2 = (ex_grid - hx) ** 2 + (ey_grid - hy) ** 2
                             vm_cur_norm = np.maximum(vm_cur_norm, weight * np.exp(-dist2 / (2.0 * rad_z**2)))
                 vm_cur_smooth = gaussian_filter(vm_cur_norm, sigma=1.0)
@@ -584,7 +585,7 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
     else:
         lo_mass = min(90.0, max(15.0, keepout_pct + 2.0))
         hi_mass = 90.0
-        search_passes = min(2, n_iters)
+        search_passes = 1
 
         st_lo = run_fsd(lo_mass, search_passes)
         if is_feasible(st_lo):

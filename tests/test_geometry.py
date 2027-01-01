@@ -52,3 +52,35 @@ def test_api_demo_and_preview() -> None:
     )
     assert r2.status_code == 200
     assert r2.json()["keepout_pct"] > base_pct
+
+
+def test_dxf_arc_bulge_export_roundtrip() -> None:
+    import ezdxf
+    from ezdxf import path as ezdxf_path
+    from shapely.geometry import Polygon
+
+    from pocketer.dxf_arcs import add_arc_lwpolyline
+
+    # Buzunar triunghiular cu colțuri rotunjite (freză Ø4 mm)
+    raw_poly = (
+        Polygon([(0, 0), (50, 0), (20, 35)])
+        .buffer(-2.35, join_style="round", quad_segs=16)
+        .buffer(2.35, join_style="round", quad_segs=16)
+    )
+    raw_n = len(raw_poly.exterior.coords) - 1
+
+    doc = ezdxf.new("R2010")
+    msp = doc.modelspace()
+    ent = add_arc_lwpolyline(msp, list(raw_poly.exterior.coords), dxfattribs={"layer": "POCKETS"})
+    assert ent is not None and ent.dxftype() == "LWPOLYLINE"
+
+    pts_xyb = list(ent.get_points("xyb"))
+    bulges = [b for _, _, b in pts_xyb if abs(b) > 1e-4]
+    assert len(bulges) >= 3, f"Expected real G02/G03 arcs, got bulges={bulges}"
+    assert len(pts_xyb) < raw_n * 0.45, f"Expected compact arc polyline, got {len(pts_xyb)} vs {raw_n}"
+
+    # Verificăm acuratețea geometrică după reconstrucția din arce
+    rebuilt_pts = [(v.x, v.y) for v in ezdxf_path.make_path(ent).flattening(0.02)]
+    rebuilt_poly = Polygon(rebuilt_pts).buffer(0)
+    area_err_pct = 100.0 * abs(rebuilt_poly.area - raw_poly.area) / raw_poly.area
+    assert area_err_pct < 0.5, f"Arc area mismatch: {area_err_pct:.2f}%"

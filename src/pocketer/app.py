@@ -65,9 +65,9 @@ def _annotate_hole_hints(plate: Plate2D, data: dict) -> None:
         elif diam >= 10.0:
             role, force_n, cat = "load_omni", 500.0, "bearing"
         elif near_cutout:
-            role, force_n, cat = "load_omni", 180.0, "motor_mount"
+            role, force_n, cat = "mount_load", 180.0, "motor_mount"
         elif dist_edge > 14.0:
-            role, force_n, cat = "load_omni", 120.0, "interior_mount"
+            role, force_n, cat = "mount_load", 120.0, "interior_mount"
         else:
             role, force_n, cat = "fixed", 0.0, "frame_mount"
 
@@ -86,7 +86,7 @@ def _annotate_hole_hints(plate: Plate2D, data: dict) -> None:
         for hd, _, _ in small[: min(4, len(small))]:
             hd["suggested_role"] = "fixed"
             hd["suggested_force_n"] = 0.0
-    if entries and not any(hd["suggested_role"] == "load_omni" for hd, _, _ in entries):
+    if entries and not any(hd["suggested_role"] in ("load_omni", "mount_load") for hd, _, _ in entries):
         biggest = max(entries, key=lambda e: e[2])[0]
         biggest["suggested_role"] = "load_omni"
         biggest["suggested_force_n"] = 500.0

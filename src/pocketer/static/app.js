@@ -1,6 +1,6 @@
 const ROLE_COLORS = {
   none: "#64748b", fixed: "#3b82f6", load_omni: "#ef4444",
-  load_dir: "#f97316", keepout: "#f59e0b", ignore: "#1e293b",
+  load_dir: "#f97316", mount_load: "#a855f7", keepout: "#f59e0b", ignore: "#1e293b",
 };
 
 let plate = null;
@@ -237,7 +237,7 @@ function renderSVG() {
       class: `hole-path ${selectedIds.has(h.id) ? "hole-selected" : ""}`,
     });
     const title = document.createElementNS(ns, "title");
-    title.textContent = `Hole #${h.id} • Ø ${fmtLen(h.diameter_mm)} • ${cfg.role}${cfg.role.startsWith("load") ? ` (${cfg.force_n} N)` : ""}`;
+    title.textContent = `Hole #${h.id} • Ø ${fmtLen(h.diameter_mm)} • ${cfg.role}${(cfg.role.startsWith("load") || cfg.role === "mount_load") ? ` (${cfg.force_n} N)` : ""}`;
     path.appendChild(title);
     path.addEventListener("click", ev => {
       ev.stopPropagation();
@@ -274,7 +274,7 @@ function syncInspector() {
   marginEl.value = first.margin_mm === null ? "" : mmToUnit(first.margin_mm).toFixed(unit === "in" ? 3 : 1);
   document.getElementById("holeForce").value = first.force_n;
   document.getElementById("holeAngle").value = first.angle_deg;
-  document.getElementById("loadControls").style.display = (first.role === "load_omni" || first.role === "load_dir") ? "block" : "none";
+  document.getElementById("loadControls").style.display = (first.role === "load_omni" || first.role === "load_dir" || first.role === "mount_load") ? "block" : "none";
   document.getElementById("angleRow").style.display = first.role === "load_dir" ? "flex" : "none";
 }
 

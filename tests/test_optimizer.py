@@ -144,9 +144,9 @@ def test_smart_hole_hints_and_z_bending_and_frame_load() -> None:
     by_id = {h["id"]: h for h in payload["holes"]}
 
     assert by_id[0]["suggested_role"] == "keepout"
-    assert by_id[1]["suggested_role"] == "load_omni" and by_id[1]["suggested_force_n"] == 180.0
+    assert by_id[1]["suggested_role"] == "mount_load" and by_id[1]["suggested_force_n"] == 180.0
     assert by_id[5]["suggested_role"] == "load_omni" and by_id[5]["suggested_force_n"] == 500.0
-    assert by_id[6]["suggested_role"] == "load_omni" and by_id[6]["suggested_force_n"] == 120.0
+    assert by_id[6]["suggested_role"] == "mount_load" and by_id[6]["suggested_force_n"] == 120.0
     assert by_id[7]["suggested_role"] == "fixed"
 
     # Verifică că Z-bending și frame_load_n returnează valori fizice reale
