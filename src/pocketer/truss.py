@@ -4,7 +4,7 @@ import numpy as np
 from scipy.spatial import Delaunay
 from shapely import prepare
 from shapely.geometry import GeometryCollection, LineString, MultiPolygon, Point, Polygon
-from shapely.ops import unary_union
+from shapely.ops import nearest_points, unary_union
 
 from pocketer.models import OptimizeRequest, Plate2D
 
@@ -107,31 +107,99 @@ def _sample_edge_stress(
     return float(np.percentile(vm_grid[iy[valid], ix[valid]], 75.0))
 
 
+def _pick_spread_ribs(
+    node_idx: int,
+    inc_edges: list[int],
+    edges: list[tuple[int, int, LineString, float]],
+    all_pts: np.ndarray,
+    s_norm: np.ndarray,
+    n_keep: int,
+) -> list[int]:
+    """Alege n_keep nervuri bine distribuite unghiular în jurul găurii (împiedică îndoirea laterală pe Z)."""
+    if len(inc_edges) <= n_keep:
+        return list(inc_edges)
+
+    p0 = all_pts[node_idx]
+    angs: dict[int, float] = {}
+    for ei in inc_edges:
+        u, v = edges[ei][0], edges[ei][1]
+        other = all_pts[v if u == node_idx else u]
+        angs[ei] = float(np.arctan2(other[1] - p0[1], other[0] - p0[0]))
+
+    chosen: list[int] = [max(inc_edges, key=lambda idx: float(s_norm[idx]))]
+    while len(chosen) < n_keep:
+        best_ei = None
+        best_val = -1.0
+        for ei in inc_edges:
+            if ei in chosen:
+                continue
+            min_sep = min(abs((angs[ei] - angs[c] + np.pi) % (2.0 * np.pi) - np.pi) for c in chosen)
+            # Favorizează separarea unghiulară (triangulare 360°) + stresul FEA
+            val = (min_sep / np.pi) * 0.72 + float(s_norm[ei]) * 0.28
+            if val > best_val:
+                best_val = val
+                best_ei = ei
+        if best_ei is None:
+            break
+        chosen.append(best_ei)
+    return chosen
+
+
 def _filter_cnc_pockets(
     raw_void,
-    design_geom: Polygon,
+    clean_design: Polygon,
     endmill_d: float,
+    min_rib_mm: float,
 ) -> list[Polygon]:
-    """Rotunjește colțurile pentru freză păstrând toate buzunarele frezabile."""
-    r_fillet = endmill_d / 2.0 + 0.30
-    min_inscribed_r = endmill_d * 0.56
-    min_pocket_area = max(np.pi * (endmill_d * 0.95) ** 2, 32.0)
+    """Rotunjește colțurile pentru freză și garantează cel puțin min_rib_mm de metal între orice două buzunare."""
+    r_fillet = endmill_d / 2.0 + 0.35
+    min_inscribed_r = endmill_d * 0.62
+    min_pocket_area = max(np.pi * (endmill_d * 1.15) ** 2, 52.0)
 
     cnc_void = raw_void.buffer(-r_fillet, join_style="round", quad_segs=16).buffer(
         r_fillet, join_style="round", quad_segs=16
     )
-    cnc_void = cnc_void.intersection(design_geom)
+    cnc_void = cnc_void.intersection(clean_design)
 
-    pockets: list[Polygon] = []
-    for poly in _extract_polygons(cnc_void):
-        if poly.area < min_pocket_area or poly.buffer(-min_inscribed_r).is_empty:
-            continue
-        valid_holes = [ring for ring in poly.interiors if Polygon(ring).area >= 20.0]
-        clean = Polygon(poly.exterior, valid_holes).simplify(0.06, preserve_topology=True)
+    candidates = [
+        p
+        for p in _extract_polygons(cnc_void)
+        if p.area >= min_pocket_area and not p.buffer(-min_inscribed_r).is_empty
+    ]
+    candidates.sort(key=lambda g: g.area, reverse=True)
+
+    # Garantăm că niciun buzunar nu lasă o punte de metal fragilă (< min_rib_mm) față de un buzunar vecin
+    kept: list[Polygon] = []
+    min_web = max(min_rib_mm * 0.92, 2.5)
+
+    for poly in candidates:
+        cur = poly
+        close_neighbors = [k for k in kept if k.distance(cur) < min_web]
+        if close_neighbors:
+            guard = unary_union(
+                [k.buffer(min_web, join_style="round", quad_segs=10) for k in close_neighbors]
+            )
+            trimmed = cur.difference(guard)
+            trimmed = trimmed.buffer(-r_fillet, join_style="round", quad_segs=14).buffer(
+                r_fillet, join_style="round", quad_segs=14
+            )
+            trimmed = trimmed.intersection(clean_design)
+            sub_polys = [
+                p
+                for p in _extract_polygons(trimmed)
+                if p.area >= min_pocket_area and not p.buffer(-min_inscribed_r).is_empty
+            ]
+            if not sub_polys:
+                continue
+            sub_polys.sort(key=lambda g: g.area, reverse=True)
+            cur = sub_polys[0]
+
+        valid_holes = [ring for ring in cur.interiors if Polygon(ring).area >= 25.0]
+        clean = Polygon(cur.exterior, valid_holes).simplify(0.06, preserve_topology=True)
         for p in _extract_polygons(clean):
-            if p.area >= min_pocket_area:
-                pockets.append(p)
-    return pockets
+            if p.area >= min_pocket_area and not p.buffer(-min_inscribed_r).is_empty:
+                kept.append(p)
+    return kept
 
 
 def generate_adaptive_truss_pockets(
@@ -146,18 +214,30 @@ def generate_adaptive_truss_pockets(
     y0: float,
     res: float,
 ) -> tuple[list[Polygon], list[tuple[np.ndarray, np.ndarray, float]]]:
-    """Ground-Structure Adaptive Truss ghidat de FEA, optimizat pentru masă minimă."""
+    """Adaptive Truss ghidat de FEA cu ancorare directă la perete, triangulare 3-way și fără punți fragile."""
     minx, miny, maxx, maxy = plate.outer.bounds
     plate_min_dim = min(maxx - minx, maxy - miny)
     cell = min(req.cell_size_mm, max(22.0, plate_min_dim * 0.95))
     cfg_by_id = {c.id: c for c in req.holes}
 
+    # Pre-curățăm fantele strâmte din design_geom (ex. între motoare Ø37 și șuruburile lor M4)
+    r_pre = req.endmill_diameter_mm * 0.65
+    clean_design = (
+        design_geom.buffer(-r_pre, join_style="round", quad_segs=14)
+        .buffer(r_pre, join_style="round", quad_segs=14)
+        .intersection(design_geom)
+    )
+    if clean_design.is_empty:
+        clean_design = design_geom
+
     outer_wall = plate.outer.difference(plate.outer.buffer(-req.wall_margin_mm))
     prepare(outer_wall)
+    inner_outer = plate.outer.buffer(-req.wall_margin_mm)
+    outer_boundary = plate.outer.exterior
 
-    load_anchors: list[tuple[float, float]] = []
-    inner_mount_anchors: list[tuple[float, float]] = []
-    wall_mount_anchors: list[tuple[float, float]] = []
+    load_holes = []
+    inner_mount_holes = []
+    wall_mount_holes = []
     large_holes = []
 
     for h in plate.holes:
@@ -168,21 +248,41 @@ def generate_adaptive_truss_pockets(
             large_holes.append(h)
             continue
         if cfg and cfg.role in ("load_omni", "load_dir"):
-            load_anchors.append((h.cx, h.cy))
+            load_holes.append(h)
             continue
         margin = cfg.margin_mm if (cfg and cfg.margin_mm is not None) else req.default_hole_margin_mm
-        if outer_wall.intersects(h.polygon.buffer(margin + 1.0)):
-            wall_mount_anchors.append((h.cx, h.cy))
+        if outer_wall.intersects(h.polygon.buffer(margin + 1.5)):
+            wall_mount_holes.append(h)
         else:
-            inner_mount_anchors.append((h.cx, h.cy))
+            inner_mount_holes.append(h)
 
     kept_xy: list[tuple[float, float]] = []
     kept_kind: list[str] = []
 
-    _append_dedup(kept_xy, kept_kind, load_anchors, "load", min_dist=6.0)
-    _append_dedup(kept_xy, kept_kind, inner_mount_anchors, "mount_inner", min_dist=8.0)
-    _append_dedup(kept_xy, kept_kind, wall_mount_anchors, "mount_wall", min_dist=10.0)
+    _append_dedup(kept_xy, kept_kind, [(h.cx, h.cy) for h in load_holes], "load", min_dist=6.0)
+    _append_dedup(kept_xy, kept_kind, [(h.cx, h.cy) for h in inner_mount_holes], "mount_inner", min_dist=8.0)
+    _append_dedup(kept_xy, kept_kind, [(h.cx, h.cy) for h in wall_mount_holes], "mount_wall", min_dist=9.0)
 
+    # 1b. Nervuri directe perpendiculare la perete (wall ties) pentru găurile apropiate de contur (ex. cele din dreapta)
+    large_union = unary_union([h.polygon for h in large_holes]) if large_holes else None
+    if large_union is not None:
+        prepare(large_union)
+    outer_cov = plate.outer.buffer(1.0)
+    prepare(outer_cov)
+
+    wall_tie_dist = max(32.0, cell * 0.72)
+    wall_tie_pairs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for h in (*load_holes, *inner_mount_holes):
+        pt = Point(h.cx, h.cy)
+        d_wall = float(outer_boundary.distance(pt))
+        if d_wall <= wall_tie_dist:
+            _, p_wall = nearest_points(pt, outer_boundary)
+            tie_seg = LineString([(h.cx, h.cy), (float(p_wall.x), float(p_wall.y))])
+            if tie_seg.length >= 2.0 and outer_cov.covers(tie_seg):
+                if large_union is None or not large_union.intersects(tie_seg):
+                    wall_tie_pairs.append(((h.cx, h.cy), (float(p_wall.x), float(p_wall.y))))
+
+    # 2. Ancore pe inelul decupajelor mari (motoare)
     ring_candidates: list[tuple[float, float]] = []
     for h in large_holes:
         cfg = cfg_by_id.get(h.id)
@@ -194,23 +294,27 @@ def generate_adaptive_truss_pockets(
             ring_candidates.append((h.cx + ring_r * np.cos(ang), h.cy + ring_r * np.sin(ang)))
     _append_dedup(kept_xy, kept_kind, ring_candidates, "ring", min_dist=max(14.0, cell * 0.35))
 
+    # 3. Ancore pe perimetru (includem mai întâi capetele nervurilor de ancorare la perete)
+    tie_wall_pts = [pw for _, pw in wall_tie_pairs]
+    _append_dedup(kept_xy, kept_kind, tie_wall_pts, "perim", min_dist=8.0)
+
     perim_candidates: list[tuple[float, float]] = []
-    inner_outer = plate.outer.buffer(-req.wall_margin_mm)
     for poly in _extract_polygons(inner_outer):
         perim_candidates.extend(_sample_ring_arclength(poly.exterior.coords, spacing=cell))
-    _append_dedup(kept_xy, kept_kind, perim_candidates, "perim", min_dist=max(10.0, min(cell * 0.35, 18.0)))
+    _append_dedup(kept_xy, kept_kind, perim_candidates, "perim", min_dist=max(12.0, min(cell * 0.38, 20.0)))
 
     base_pts = np.array(kept_xy, dtype=np.float64) if kept_xy else np.empty((0, 2), dtype=np.float64)
 
+    # 4. Puncte interioare doar în spații deschise largi (evită "stelele" inutile în zone înguste)
     cx_mid, cy_mid = 0.5 * (minx + maxx), 0.5 * (miny + maxy)
     dy = cell * np.sqrt(3.0) / 2.0
     n_rows = int(np.ceil((maxy - miny) / dy)) + 2
     n_cols = int(np.ceil((maxx - minx) / cell)) + 2
 
-    safe_interior = design_geom.buffer(-cell * 0.28)
+    safe_interior = clean_design.buffer(-cell * 0.36)
     prepare(safe_interior)
     interior_pts: list[tuple[float, float]] = []
-    min_sep2 = (cell * 0.62) ** 2
+    min_sep2 = (cell * 0.74) ** 2
 
     for r_i in range(-n_rows // 2, n_rows // 2 + 1):
         y = cy_mid + r_i * dy
@@ -235,47 +339,56 @@ def generate_adaptive_truss_pockets(
     if len(all_pts) < 4:
         return [], []
 
+    # 5. Triangulare Delaunay + forțare wall-ties
     tri = Delaunay(all_pts)
     edge_set: set[tuple[int, int]] = set()
     for a, b, c in tri.simplices:
         for u, v in ((a, b), (b, c), (c, a)):
             edge_set.add((int(min(u, v)), int(max(u, v))))
 
-    outer_cov = plate.outer.buffer(1.0)
-    prepare(outer_cov)
-    boundary = plate.outer.exterior
+    mandatory_pairs: set[tuple[int, int]] = set()
+    for ph, pw in wall_tie_pairs:
+        u = int(np.argmin((all_pts[:, 0] - ph[0]) ** 2 + (all_pts[:, 1] - ph[1]) ** 2))
+        v = int(np.argmin((all_pts[:, 0] - pw[0]) ** 2 + (all_pts[:, 1] - pw[1]) ** 2))
+        if u != v:
+            pair = (min(u, v), max(u, v))
+            edge_set.add(pair)
+            mandatory_pairs.add(pair)
+
     sliver_lim = min(
         req.wall_margin_mm + req.min_rib_mm + 1.6 * req.endmill_diameter_mm,
         0.30 * plate_min_dim,
     )
 
-    large_union = unary_union([h.polygon for h in large_holes]) if large_holes else None
-    if large_union is not None:
-        prepare(large_union)
-
     edges: list[tuple[int, int, LineString, float]] = []
     raw_stresses: list[float] = []
+    mandatory_edge_idxs: set[int] = set()
+
     for u, v in edge_set:
         p1, p2 = all_pts[u], all_pts[v]
         seg = LineString([(p1[0], p1[1]), (p2[0], p2[1])])
-        if seg.length < 1e-2 or seg.length > cell * 2.5:
-            continue
-        if not outer_cov.covers(seg):
-            continue
-        if large_union is not None and large_union.contains(seg.interpolate(0.5, normalized=True)):
-            continue
-        # Suprimă doar nervurile redundante lipite paralel de peretele exterior
-        if node_kinds[u] != "load" and node_kinds[v] != "load":
-            d_max = max(
-                boundary.distance(Point(p1[0], p1[1])),
-                boundary.distance(Point(p2[0], p2[1])),
-                boundary.distance(seg.interpolate(0.5, normalized=True)),
-            )
-            if d_max < sliver_lim:
+        is_mandatory = (u, v) in mandatory_pairs
+        if not is_mandatory:
+            if seg.length < 1e-2 or seg.length > cell * 2.5:
                 continue
+            if not outer_cov.covers(seg):
+                continue
+            if large_union is not None and large_union.contains(seg.interpolate(0.5, normalized=True)):
+                continue
+            if node_kinds[u] != "load" and node_kinds[v] != "load":
+                d_max = max(
+                    outer_boundary.distance(Point(p1[0], p1[1])),
+                    outer_boundary.distance(Point(p2[0], p2[1])),
+                    outer_boundary.distance(seg.interpolate(0.5, normalized=True)),
+                )
+                if d_max < sliver_lim:
+                    continue
         s = _sample_edge_stress(p1, p2, vm_grid, in_plate, x0, y0, res)
+        ei = len(edges)
         edges.append((u, v, seg, s))
         raw_stresses.append(s)
+        if is_mandatory:
+            mandatory_edge_idxs.add(ei)
 
     if not edges:
         return [], []
@@ -284,45 +397,82 @@ def generate_adaptive_truss_pockets(
     s_hi = max(float(np.percentile(s_arr, 95.0)), float(s_arr.max()), 1e-12)
     s_norm = np.clip(s_arr / s_hi, 0.0, 1.0)
 
-    # Protejăm nervuri DOAR pentru găurile de sarcină și șuruburile interioare neancorate în perete
+    # 6. Protejăm wall-ties + minim 3 nervuri distribuite unghiular pe fiecare șurub interior / rulment
     incident: dict[int, list[int]] = {}
     for ei, (u, v, _, _) in enumerate(edges):
         incident.setdefault(u, []).append(ei)
         incident.setdefault(v, []).append(ei)
 
-    protected: set[int] = set()
+    protected: set[int] = set(mandatory_edge_idxs)
     for node_idx, kind in enumerate(node_kinds):
-        if kind in ("load", "mount_inner") and node_idx in incident:
-            n_keep = 3 if kind == "load" else 2
-            top_e = sorted(incident[node_idx], key=lambda idx: s_norm[idx], reverse=True)[:n_keep]
-            protected.update(top_e)
+        if node_idx not in incident:
+            continue
+        if kind == "load":
+            protected.update(_pick_spread_ribs(node_idx, incident[node_idx], edges, all_pts, s_norm, 4))
+        elif kind == "mount_inner":
+            protected.update(_pick_spread_ribs(node_idx, incident[node_idx], edges, all_pts, s_norm, 3))
 
-    max_rib = min(req.min_rib_mm * 3.0, cell * 0.42)
+    # Când ținta de masă e mare (ex. policarbonat subțire în modul Auto-Min SF), permitem nervuri mai groase
+    rib_mult = 3.0 if req.target_mass_pct < 70.0 else 5.5
+    max_rib = min(req.min_rib_mm * rib_mult, cell * 0.65)
     target_area = (req.target_mass_pct / 100.0) * plate_shape.area
 
     def build_pockets(
         beta: float, drop_thresh: float = 0.0
     ) -> tuple[list[Polygon], float, list[tuple[np.ndarray, np.ndarray, float]]]:
+        active_edges = [
+            ei
+            for ei in range(len(edges))
+            if not (drop_thresh > 0.0 and ei not in protected and float(s_norm[ei]) < drop_thresh)
+        ]
+        if drop_thresh > 0.0 and active_edges:
+            active_set = set(active_edges)
+            changed = True
+            while changed:
+                changed = False
+                deg: dict[int, int] = {}
+                for ei in active_set:
+                    u, v = edges[ei][0], edges[ei][1]
+                    deg[u] = deg.get(u, 0) + 1
+                    deg[v] = deg.get(v, 0) + 1
+                to_drop = [
+                    ei
+                    for ei in active_set
+                    if ei not in protected
+                    and (
+                        (node_kinds[edges[ei][0]] == "interior" and deg.get(edges[ei][0], 0) <= 1)
+                        or (node_kinds[edges[ei][1]] == "interior" and deg.get(edges[ei][1], 0) <= 1)
+                    )
+                ]
+                if to_drop:
+                    active_set.difference_update(to_drop)
+                    changed = True
+            active_edges = sorted(active_set)
+
         rib_specs: list[tuple[np.ndarray, np.ndarray, float]] = []
         rib_geoms = []
-        for ei, (_, _, seg, _) in enumerate(edges):
+        for ei in active_edges:
+            _, _, seg, _ = edges[ei]
             sn = float(s_norm[ei])
-            if drop_thresh > 0.0 and ei not in protected and sn < drop_thresh:
-                continue
-            w_rib = float(min(max_rib, req.min_rib_mm + beta * (sn**0.8)))
+            w_rib = float(min(max_rib, req.min_rib_mm + beta * (0.25 + 0.75 * (sn**0.75))))
             c0, c1 = seg.coords[0], seg.coords[-1]
             rib_specs.append((np.array(c0, dtype=np.float64), np.array(c1, dtype=np.float64), w_rib))
             rib_geoms.append(seg.buffer(0.5 * w_rib, cap_style="round", quad_segs=8))
 
         ribs = unary_union(rib_geoms) if rib_geoms else Polygon()
-        pockets = _filter_cnc_pockets(design_geom.difference(ribs), design_geom, req.endmill_diameter_mm)
+        pockets = _filter_cnc_pockets(
+            clean_design.difference(ribs),
+            clean_design,
+            req.endmill_diameter_mm,
+            req.min_rib_mm,
+        )
         kept_area = plate_shape.area - sum(p.area for p in pockets)
         return pockets, kept_area, rib_specs
 
     best_pockets, best_area, best_ribs = build_pockets(0.0, 0.0)
 
     if best_area < target_area:
-        lo, hi = 0.0, max(0.0, (max_rib - req.min_rib_mm) * 1.4)
+        lo, hi = 0.0, max(0.0, (max_rib - req.min_rib_mm) * 1.6)
         for _ in range(7):
             mid = 0.5 * (lo + hi)
             p_cand, a_cand, r_cand = build_pockets(mid, 0.0)
@@ -333,7 +483,7 @@ def generate_adaptive_truss_pockets(
             else:
                 hi = mid
     elif best_area > target_area * 1.02:
-        lo, hi = 0.0, 0.92
+        lo, hi = 0.0, 0.98
         for _ in range(8):
             mid = 0.5 * (lo + hi)
             p_cand, a_cand, r_cand = build_pockets(0.0, mid)
@@ -364,6 +514,15 @@ def generate_fea_isogrid_pockets(
     minx, miny, maxx, maxy = plate.outer.bounds
     cx_mid, cy_mid = 0.5 * (minx + maxx), 0.5 * (miny + maxy)
 
+    r_pre = req.endmill_diameter_mm * 0.65
+    clean_design = (
+        design_geom.buffer(-r_pre, join_style="round", quad_segs=14)
+        .buffer(r_pre, join_style="round", quad_segs=14)
+        .intersection(design_geom)
+    )
+    if clean_design.is_empty:
+        clean_design = design_geom
+
     n_rows = int(np.ceil((maxy - miny) / dy)) + 4
     n_cols = int(np.ceil((maxx - minx) / s)) + 4
     r_min, r_max = -n_rows // 2, n_rows // 2 + 1
@@ -373,7 +532,7 @@ def generate_fea_isogrid_pockets(
         x_off = 0.5 * s if (r % 2 != 0) else 0.0
         return np.array([cx_mid + c * s + x_off, cy_mid + r * dy], dtype=np.float64)
 
-    prepare(design_geom)
+    prepare(clean_design)
     edges: list[tuple[LineString, np.ndarray, np.ndarray, float]] = []
     raw_stresses: list[float] = []
 
@@ -389,7 +548,7 @@ def generate_fea_isogrid_pockets(
             for nr, nc in neighbors:
                 p2 = node_xy(nr, nc)
                 seg = LineString([(p1[0], p1[1]), (p2[0], p2[1])])
-                if not design_geom.intersects(seg):
+                if not clean_design.intersects(seg):
                     continue
                 stress = _sample_edge_stress(p1, p2, vm_grid, in_plate, x0, y0, res)
                 edges.append((seg, p1, p2, stress))
@@ -402,7 +561,8 @@ def generate_fea_isogrid_pockets(
     s_hi = max(float(np.percentile(s_arr, 95.0)), float(s_arr.max()), 1e-12)
     s_norm = np.clip(s_arr / s_hi, 0.0, 1.0)
 
-    max_rib = min(req.min_rib_mm * 2.8, s * 0.40)
+    rib_mult = 2.8 if req.target_mass_pct < 70.0 else 5.0
+    max_rib = min(req.min_rib_mm * rib_mult, s * 0.60)
     target_area = (req.target_mass_pct / 100.0) * plate_shape.area
 
     def build_pockets(
@@ -411,18 +571,23 @@ def generate_fea_isogrid_pockets(
         rib_specs: list[tuple[np.ndarray, np.ndarray, float]] = []
         rib_geoms = []
         for (seg, p1, p2, _), sn in zip(edges, s_norm):
-            w_rib = float(min(max_rib, req.min_rib_mm + beta * (sn**0.85)))
+            w_rib = float(min(max_rib, req.min_rib_mm + beta * (0.25 + 0.75 * (sn**0.80))))
             rib_specs.append((p1, p2, w_rib))
             rib_geoms.append(seg.buffer(0.5 * w_rib, cap_style="round", quad_segs=8))
 
         ribs = unary_union(rib_geoms)
-        pockets = _filter_cnc_pockets(design_geom.difference(ribs), design_geom, req.endmill_diameter_mm)
+        pockets = _filter_cnc_pockets(
+            clean_design.difference(ribs),
+            clean_design,
+            req.endmill_diameter_mm,
+            req.min_rib_mm,
+        )
         kept_area = plate_shape.area - sum(p.area for p in pockets)
         return pockets, kept_area, rib_specs
 
     best_pockets, best_area, best_ribs = build_pockets(0.0)
     if best_area < target_area:
-        lo, hi = 0.0, max(0.0, (max_rib - req.min_rib_mm) * 1.5)
+        lo, hi = 0.0, max(0.0, (max_rib - req.min_rib_mm) * 1.6)
         for _ in range(7):
             mid = 0.5 * (lo + hi)
             p_cand, a_cand, r_cand = build_pockets(mid)

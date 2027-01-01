@@ -6,9 +6,11 @@ from typing import Literal
 from pydantic import BaseModel, Field
 from shapely.geometry import Polygon
 
+
 HoleRole = Literal["none", "fixed", "load_omni", "load_dir", "keepout", "ignore"]
 QualityLevel = Literal["fast", "balanced", "fine"]
 StrategyType = Literal["truss", "isogrid"]
+OptimizationGoal = Literal["target_mass", "min_sf"]
 
 
 @dataclass
@@ -52,6 +54,11 @@ class OptimizationResult:
     iterations: int
     elapsed_s: float
     grid_shape: tuple[int, int]
+    z_bending_mpa: float = 0.0
+    z_bending_sf: float = 99.9
+    z_bending_warning: str | None = None
+    goal_met: bool = True
+    stop_reason: str | None = None
 
 
 class HoleConfig(BaseModel):
@@ -69,6 +76,7 @@ class PreviewRequest(BaseModel):
     target_mass_pct: float = Field(default=45.0, ge=15.0, le=90.0)
     thickness_mm: float = Field(default=3.0, ge=0.5, le=50.0)
     material_id: str = "al_6061"
+    goal: OptimizationGoal = "target_mass"
     holes: list[HoleConfig] = Field(default_factory=list)
 
 
@@ -78,4 +86,8 @@ class OptimizeRequest(PreviewRequest):
     strategy: StrategyType = "truss"
     cell_size_mm: float = Field(default=44.0, ge=18.0, le=120.0)
     frame_stiffness: bool = True
+    frame_load_n: float = Field(default=250.0, ge=0.0, le=10000.0)
+    lateral_load_n: float = Field(default=50.0, ge=0.0, le=2000.0)
     fsd_iterations: int = Field(default=3, ge=1, le=5)
+    min_safety_factor: float = Field(default=3.0, ge=1.1, le=20.0)
+    min_buckling_sf: float = Field(default=3.0, ge=1.1, le=20.0)

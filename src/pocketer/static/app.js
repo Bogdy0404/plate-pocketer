@@ -105,20 +105,29 @@ function setPlate(data, autoAssign = false) {
 
 function autoAssignHoles(refresh = true) {
   if (!plate || !plate.holes.length) return;
-  const groups = plate.diameter_groups;
-  if (groups.length >= 2) {
-    const maxD = groups[0].diameter_mm;
+  const hasHints = plate.holes.some(h => h.suggested_role);
+  if (hasHints) {
     plate.holes.forEach(h => {
-      const isBearing = h.diameter_mm >= Math.max(9.5, maxD * 0.85);
-      holeConfigs.set(h.id, { id: h.id, role: isBearing ? "load_omni" : "fixed", force_n: 500, angle_deg: 0, margin_mm: null });
+      const role = h.suggested_role || "fixed";
+      const force_n = h.suggested_force_n !== undefined ? h.suggested_force_n : (role === "load_omni" ? 500 : 0);
+      holeConfigs.set(h.id, { id: h.id, role, force_n, angle_deg: 0, margin_mm: null });
     });
   } else {
-    const cx = (plate.bounds.minx + plate.bounds.maxx) / 2;
-    const span = plate.bounds.maxx - plate.bounds.minx;
-    plate.holes.forEach(h => {
-      const isCenter = Math.abs(h.cx - cx) < span * 0.25;
-      holeConfigs.set(h.id, { id: h.id, role: isCenter ? "load_omni" : "fixed", force_n: 500, angle_deg: 0, margin_mm: null });
-    });
+    const groups = plate.diameter_groups;
+    if (groups.length >= 2) {
+      const maxD = groups[0].diameter_mm;
+      plate.holes.forEach(h => {
+        const isBearing = h.diameter_mm >= Math.max(9.5, maxD * 0.85);
+        holeConfigs.set(h.id, { id: h.id, role: isBearing ? "load_omni" : "fixed", force_n: 500, angle_deg: 0, margin_mm: null });
+      });
+    } else {
+      const cx = (plate.bounds.minx + plate.bounds.maxx) / 2;
+      const span = plate.bounds.maxx - plate.bounds.minx;
+      plate.holes.forEach(h => {
+        const isCenter = Math.abs(h.cx - cx) < span * 0.25;
+        holeConfigs.set(h.id, { id: h.id, role: isCenter ? "load_omni" : "fixed", force_n: 500, angle_deg: 0, margin_mm: null });
+      });
+    }
   }
   if (refresh) { renderSVG(); syncInspector(); schedulePreview(); }
 }
@@ -128,6 +137,10 @@ function updateMetaAndSliders() {
     document.getElementById("plateMeta").textContent =
       `${plate.name} • ${fmtLen(plate.width_mm)} × ${fmtLen(plate.height_mm)} • ${plate.holes.length} holes`;
   }
+  document.getElementById("frameLoadVal").textContent = `${document.getElementById("frameLoadN").value} N`;
+  document.getElementById("latLoadVal").textContent = `${document.getElementById("lateralLoadN").value} N`;
+  document.getElementById("minSfVal").textContent = `${parseFloat(document.getElementById("minStressSf").value).toFixed(1)}×`;
+  document.getElementById("minBuckleVal").textContent = `${parseFloat(document.getElementById("minBuckleSf").value).toFixed(1)}×`;
   document.getElementById("thickVal").textContent = fmtLen(parseFloat(document.getElementById("thicknessMm").value), 2);
   document.getElementById("wallVal").textContent = fmtLen(parseFloat(document.getElementById("wallMargin").value));
   document.getElementById("bossVal").textContent = fmtLen(parseFloat(document.getElementById("bossMargin").value));
@@ -224,7 +237,7 @@ function renderSVG() {
       class: `hole-path ${selectedIds.has(h.id) ? "hole-selected" : ""}`,
     });
     const title = document.createElementNS(ns, "title");
-    title.textContent = `Hole #${h.id} • Ø ${fmtLen(h.diameter_mm)} • role: ${cfg.role}`;
+    title.textContent = `Hole #${h.id} • Ø ${fmtLen(h.diameter_mm)} • ${cfg.role}${cfg.role.startsWith("load") ? ` (${cfg.force_n} N)` : ""}`;
     path.appendChild(title);
     path.addEventListener("click", ev => {
       ev.stopPropagation();
@@ -235,7 +248,7 @@ function renderSVG() {
 
     if (cfg.role === "load_omni" || cfg.role === "load_dir") {
       const angles = cfg.role === "load_omni" ? [0, 90, 180, 270] : [cfg.angle_deg];
-      const len = Math.max(h.diameter_mm * 0.75, 8);
+      const len = Math.max(h.diameter_mm * 0.65, 4.5);
       angles.forEach(deg => {
         const rad = (deg * Math.PI) / 180;
         addEl("line", {
@@ -279,6 +292,7 @@ function buildPayload() {
   return {
     thickness_mm: parseFloat(document.getElementById("thicknessMm").value),
     material_id: document.getElementById("materialId").value,
+    goal: document.getElementById("optGoal").value,
     wall_margin_mm: parseFloat(document.getElementById("wallMargin").value),
     default_hole_margin_mm: parseFloat(document.getElementById("bossMargin").value),
     min_rib_mm: parseFloat(document.getElementById("minRib").value),
@@ -288,7 +302,11 @@ function buildPayload() {
     strategy: document.getElementById("strategy").value,
     cell_size_mm: parseFloat(document.getElementById("cellSize").value),
     frame_stiffness: document.getElementById("frameStiff").checked,
+      frame_load_n: parseFloat(document.getElementById("frameLoadN").value),
+      lateral_load_n: parseFloat(document.getElementById("lateralLoadN").value),
       fsd_iterations: parseInt(document.getElementById("fsdIterations").value, 10),
+      min_safety_factor: parseFloat(document.getElementById("minStressSf").value),
+      min_buckling_sf: parseFloat(document.getElementById("minBuckleSf").value),
     holes: [...holeConfigs.values()],
   };
 }
@@ -337,9 +355,20 @@ async function runOptimization() {
     document.getElementById("kpiBuckle").style.color = bCol;
     document.getElementById("kpiBuckle").textContent = data.buckling_sf >= 99 ? ">99×" : `${data.buckling_sf}×`;
     const bw = document.getElementById("buckleWarn");
-    bw.style.display = data.buckling_warning ? "block" : "none";
-    bw.textContent = data.buckling_warning || "";
-    document.getElementById("kpiFooter").textContent = `${data.pockets_count} pockets • ${data.elapsed_s}s • Stiffness kept: ${data.stiffness_retained_pct}%`;
+    const warns = [data.buckling_warning, data.z_bending_warning].filter(Boolean);
+    bw.style.display = warns.length ? "block" : "none";
+    bw.textContent = warns.join(" | ");
+    const gs = document.getElementById("goalStatus");
+    if (data.stop_reason) {
+      gs.style.display = "block";
+      gs.textContent = data.stop_reason;
+      gs.style.background = data.goal_met ? "rgba(52,211,153,0.12)" : "rgba(239,68,68,0.15)";
+      gs.style.borderColor = data.goal_met ? "rgba(52,211,153,0.35)" : "rgba(239,68,68,0.45)";
+      gs.style.color = data.goal_met ? "#a7f3d0" : "#fecaca";
+    } else {
+      gs.style.display = "none";
+    }
+    document.getElementById("kpiFooter").textContent = `${data.pockets_count} pockets • ${data.elapsed_s}s • Stiffness kept: ${data.stiffness_retained_pct}% • Z-Bend SF: ${data.z_bending_sf >= 99 ? ">99×" : data.z_bending_sf + "×"}`;
     document.getElementById("cbarPeak").textContent = `${data.peak_stress_mpa} MPa`;
     optimizedPlateIds.add(plate.id);
     document.getElementById("downloadBtn").style.display = "block";
@@ -424,3 +453,25 @@ window.addEventListener("resize", fitView);
 
 
 loadDemo();
+
+function syncGoalVisibility() {
+  const isAuto = document.getElementById("optGoal").value === "min_sf";
+  document.getElementById("targetMassRow").style.display = isAuto ? "none" : "flex";
+  document.getElementById("minSfRow").style.display = isAuto ? "flex" : "none";
+  document.getElementById("minBuckleRow").style.display = isAuto ? "flex" : "none";
+}
+document.getElementById("optGoal").addEventListener("change", () => {
+  syncGoalVisibility();
+  schedulePreview();
+});
+["minStressSf", "minBuckleSf"].forEach(id => {
+  document.getElementById(id).addEventListener("input", updateMetaAndSliders);
+});
+syncGoalVisibility();
+
+["frameLoadN", "lateralLoadN"].forEach(id => {
+  document.getElementById(id).addEventListener("input", updateMetaAndSliders);
+});
+document.getElementById("frameStiff").addEventListener("change", () => {
+  document.getElementById("frameLoadRow").style.display = document.getElementById("frameStiff").checked ? "flex" : "none";
+});

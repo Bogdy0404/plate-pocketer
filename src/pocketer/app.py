@@ -45,8 +45,56 @@ def _store_plate(plate: Plate2D, step_ctx: StepPlateContext | None = None) -> No
         _STEP_PLATES.pop(old_id, None)
 
 
+def _annotate_hole_hints(plate: Plate2D, data: dict) -> None:
+    """Sugerează automat roluri fizice: decupaje mari=keepout, rulmenți=500N, șuruburi motor/interioare=load, perimetru=fixed."""
+    boundary = plate.outer.exterior
+    cutouts = [h for h in plate.holes if 2.0 * h.radius_eq >= 24.0]
+    hole_by_id = {h.id: h for h in plate.holes}
+
+    entries: list[tuple[dict, float, float]] = []
+    for hd in data.get("holes", []):
+        h = hole_by_id.get(hd["id"])
+        if h is None:
+            continue
+        diam = 2.0 * h.radius_eq
+        dist_edge = float(boundary.distance(h.polygon))
+        near_cutout = diam < 10.0 and any(h.polygon.distance(c.polygon) <= 14.0 for c in cutouts)
+
+        if diam >= 24.0:
+            role, force_n, cat = "keepout", 0.0, "clearance"
+        elif diam >= 10.0:
+            role, force_n, cat = "load_omni", 500.0, "bearing"
+        elif near_cutout:
+            role, force_n, cat = "load_omni", 180.0, "motor_mount"
+        elif dist_edge > 14.0:
+            role, force_n, cat = "load_omni", 120.0, "interior_mount"
+        else:
+            role, force_n, cat = "fixed", 0.0, "frame_mount"
+
+        hd["dist_to_edge_mm"] = round(dist_edge, 1)
+        hd["near_cutout"] = near_cutout
+        hd["hole_category"] = cat
+        hd["suggested_role"] = role
+        hd["suggested_force_n"] = force_n
+        entries.append((hd, dist_edge, diam))
+
+    # Garanții: minim 2 prinderi Fixed și minim 1 gaură de sarcină
+    if entries and not any(hd["suggested_role"] == "fixed" for hd, _, _ in entries):
+        small = sorted((e for e in entries if e[2] < 10.0), key=lambda e: e[1]) or sorted(
+            entries, key=lambda e: e[1]
+        )
+        for hd, _, _ in small[: min(4, len(small))]:
+            hd["suggested_role"] = "fixed"
+            hd["suggested_force_n"] = 0.0
+    if entries and not any(hd["suggested_role"] == "load_omni" for hd, _, _ in entries):
+        biggest = max(entries, key=lambda e: e[2])[0]
+        biggest["suggested_role"] = "load_omni"
+        biggest["suggested_force_n"] = 500.0
+
+
 def _plate_payload(plate: Plate2D) -> dict:
     data = serialize_plate(plate)
+    _annotate_hole_hints(plate, data)
     sctx = _STEP_PLATES.get(plate.id)
     data["is_step"] = sctx is not None
     data["assembly_id"] = sctx.assembly_id if sctx else None
@@ -164,7 +212,7 @@ def preview_keepout(plate_id: str, req: PreviewRequest) -> dict:
         "keepout_pct": keepout_pct,
         "warning": (
             f"Keep-out ({keepout_pct}%) exceeds target mass ({req.target_mass_pct}%)."
-            if keepout_pct >= req.target_mass_pct
+            if req.goal == "target_mass" and keepout_pct >= req.target_mass_pct
             else None
         ),
     }
@@ -197,11 +245,16 @@ def run_optimization(plate_id: str, req: OptimizeRequest) -> dict:
         "buckling_sf": res.buckling_sf,
         "buckling_risk_ribs": res.buckling_risk_ribs,
         "buckling_warning": res.buckling_warning,
+        "z_bending_mpa": res.z_bending_mpa,
+        "z_bending_sf": res.z_bending_sf,
+        "z_bending_warning": res.z_bending_warning,
         "heatmap_png_b64": res.heatmap_png_b64,
         "heatmap_bounds": list(res.heatmap_bounds),
         "iterations": res.iterations,
         "elapsed_s": res.elapsed_s,
         "grid_shape": list(res.grid_shape),
+        "goal_met": res.goal_met,
+        "stop_reason": res.stop_reason,
     }
 
 

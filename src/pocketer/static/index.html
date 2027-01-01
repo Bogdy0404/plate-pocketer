@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Plate Pocketer — FEA-Driven CNC Pocketing</title>
-  <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/style.css?v=7" />
 </head>
 <body>
   <header>
@@ -97,7 +97,16 @@
             <button class="chip" data-tool="4.0">4 mm</button>
             <button class="chip" data-tool="6.35">1/4"</button>
           </div>
-          <div class="row"><span>Target Mass: <b id="massVal">45%</b></span><input id="targetMass" type="range" min="20" max="80" step="5" value="45" /></div>
+          <div class="row">
+            <span>Goal:</span>
+            <select id="optGoal" style="max-width:175px;">
+              <option value="target_mass" selected>Target Mass (%)</option>
+              <option value="min_sf">Min Mass → Target SF</option>
+            </select>
+          </div>
+          <div class="row" id="targetMassRow"><span>Target Mass: <b id="massVal">45%</b></span><input id="targetMass" type="range" min="20" max="80" step="5" value="45" /></div>
+          <div class="row" id="minSfRow" style="display:none;"><span>Min Stress SF: <b id="minSfVal">3.0×</b></span><input id="minStressSf" type="range" min="1.5" max="10.0" step="0.5" value="3.0" /></div>
+          <div class="row" id="minBuckleRow" style="display:none;"><span>Min Buckling SF: <b id="minBuckleVal">3.0×</b></span><input id="minBuckleSf" type="range" min="1.5" max="10.0" step="0.5" value="3.0" /></div>
           <div class="row">
             <span>Strategy:</span>
             <select id="strategy">
@@ -110,6 +119,8 @@
             <span>Global Frame Stiffness:</span>
             <input id="frameStiff" type="checkbox" checked />
           </div>
+          <div class="row" id="frameLoadRow"><span>Perimeter Load: <b id="frameLoadVal">250 N</b></span><input id="frameLoadN" type="range" min="0" max="1500" step="50" value="250" /></div>
+          <div class="row"><span>Lateral Z-Load: <b id="latLoadVal">50 N</b></span><input id="lateralLoadN" type="range" min="0" max="300" step="10" value="50" /></div>
           <div class="row">
             <span>FSD Passes:</span>
             <select id="fsdIterations" style="max-width:165px;">
@@ -144,6 +155,7 @@
             <div class="kpi"><span class="val" id="kpiBuckle">—</span><span class="lbl">Buckling SF</span></div>
           </div>
           <div id="buckleWarn" class="warn" style="margin:0 0 8px 0;"></div>
+          <div id="goalStatus" style="display:none;font-size:11px;padding:6px 8px;border-radius:6px;margin:0 0 8px 0;background:rgba(52,211,153,0.12);border:1px solid rgba(52,211,153,0.35);color:#a7f3d0;"></div>
           <div style="font-size:11px;color:var(--muted);margin-bottom:6px;" id="kpiFooter"></div>
           <div class="row">
             <span>Show Von Mises Stress:</span>
@@ -169,6 +181,6 @@
     </div>
   </main>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=8"></script>
 </body>
 </html>
