@@ -6,7 +6,6 @@ from typing import Literal
 from pydantic import BaseModel, Field
 from shapely.geometry import Polygon
 
-
 HoleRole = Literal["none", "fixed", "load_omni", "load_dir", "keepout", "ignore"]
 QualityLevel = Literal["fast", "balanced", "fine"]
 StrategyType = Literal["truss", "isogrid"]
