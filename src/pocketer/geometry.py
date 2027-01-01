@@ -59,7 +59,71 @@ def _extract_valid_polygons(geom: BaseGeometry) -> list[Polygon]:
     return []
 
 
-def load_dxf_bytes(data: bytes, filename: str, flatness: float = 0.1) -> Plate2D:
+def _iter_dxf_entities(entities):
+    for e in entities:
+        if e.dxftype() == "INSERT":
+            yield from _iter_dxf_entities(e.virtual_entities())
+        else:
+            yield e
+
+
+def _snap_open_chains(chains: list[list[tuple[float, float]]], tol: float = 0.05) -> list[LineString]:
+    """Lipește capetele segmentelor aflate la <= tol mm ca polygonize să închidă arce/slot-uri cu micro-gap."""
+    anchors: list[tuple[float, float]] = []
+    tol2 = tol * tol
+
+    def snap(pt: tuple[float, float]) -> tuple[float, float]:
+        x, y = pt
+        for ax, ay in anchors:
+            if (x - ax) ** 2 + (y - ay) ** 2 <= tol2:
+                return (ax, ay)
+        anchors.append((x, y))
+        return (x, y)
+
+    lines: list[LineString] = []
+    for pts in chains:
+        if len(pts) < 2:
+            continue
+        snapped = list(pts)
+        snapped[0] = snap(snapped[0])
+        snapped[-1] = snap(snapped[-1])
+        lines.append(LineString(snapped))
+    return lines
+
+
+def _iter_dxf_entities(entities):
+    for e in entities:
+        if e.dxftype() == "INSERT":
+            yield from _iter_dxf_entities(e.virtual_entities())
+        else:
+            yield e
+
+
+def _snap_open_chains(chains: list[list[tuple[float, float]]], tol: float = 0.05) -> list[LineString]:
+    """Lipește capetele segmentelor aflate la <= tol mm ca polygonize să închidă arce/slot-uri cu micro-gap."""
+    anchors: list[tuple[float, float]] = []
+    tol2 = tol * tol
+
+    def snap(pt: tuple[float, float]) -> tuple[float, float]:
+        x, y = pt
+        for ax, ay in anchors:
+            if (x - ax) ** 2 + (y - ay) ** 2 <= tol2:
+                return (ax, ay)
+        anchors.append((x, y))
+        return (x, y)
+
+    lines: list[LineString] = []
+    for pts in chains:
+        if len(pts) < 2:
+            continue
+        snapped = list(pts)
+        snapped[0] = snap(snapped[0])
+        snapped[-1] = snap(snapped[-1])
+        lines.append(LineString(snapped))
+    return lines
+
+
+def load_dxf_bytes(data: bytes, filename: str, flatness: float = 0.02) -> Plate2D:
     """Încarcă un fișier DXF (ASCII sau Binary) în obiectul standard Plate2D."""
     with tempfile.NamedTemporaryFile(suffix=".dxf", delete=True) as tmp:
         tmp.write(data)
@@ -68,27 +132,32 @@ def load_dxf_bytes(data: bytes, filename: str, flatness: float = 0.1) -> Plate2D
 
     msp = doc.modelspace()
     closed_polys: list[Polygon] = []
-    open_segments: list[LineString] = []
+    open_chains: list[list[tuple[float, float]]] = []
+    snap_tol = 0.05
 
-    for e in msp:
+    for e in _iter_dxf_entities(msp):
         dxftype = e.dxftype()
         if dxftype == "CIRCLE":
             c = e.dxf.center
             closed_polys.append(Point(c.x, c.y).buffer(e.dxf.radius, quad_segs=32))
         elif dxftype in {"LINE", "ARC", "LWPOLYLINE", "POLYLINE", "SPLINE", "ELLIPSE"}:
             p = ezdxf_path.make_path(e)
-            pts = [(round(v.x, 3), round(v.y, 3)) for v in p.flattening(flatness)]
+            pts = [(round(v.x, 4), round(v.y, 4)) for v in p.flattening(flatness)]
             if len(pts) < 2:
                 continue
-            if getattr(e, "is_closed", False) and pts[0] != pts[-1]:
-                pts.append(pts[0])
-            if len(pts) >= 4 and pts[0] == pts[-1]:
-                closed_polys.extend(_extract_valid_polygons(Polygon(pts)))
+            is_closed = bool(getattr(e, "is_closed", False) or getattr(e, "closed", False))
+            dist_ends = float(np.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]))
+            if is_closed or (len(pts) >= 4 and dist_ends <= snap_tol):
+                if pts[0] != pts[-1]:
+                    pts.append(pts[0])
+                if len(pts) >= 4:
+                    closed_polys.extend(_extract_valid_polygons(Polygon(pts)))
             else:
-                open_segments.append(LineString(pts))
+                open_chains.append(pts)
 
-    if open_segments:
-        for poly in polygonize(unary_union(open_segments)):
+    if open_chains:
+        snapped_lines = _snap_open_chains(open_chains, tol=snap_tol)
+        for poly in polygonize(unary_union(snapped_lines)):
             closed_polys.extend(_extract_valid_polygons(poly))
 
     if not closed_polys:
@@ -99,10 +168,16 @@ def load_dxf_bytes(data: bytes, filename: str, flatness: float = 0.1) -> Plate2D
 
     holes: list[HoleGeometry] = []
     for poly in closed_polys[1:]:
-        if outer.contains(poly.representative_point()):
-            c = poly.centroid
-            r_eq = float(np.sqrt(poly.area / np.pi))
-            holes.append(HoleGeometry(id=len(holes), cx=c.x, cy=c.y, radius_eq=r_eq, polygon=poly))
+        if not outer.contains(poly.representative_point()):
+            continue
+        c = poly.centroid
+        r_eq = float(np.sqrt(poly.area / np.pi))
+        # Evită găuri dublate din DXF-uri cu entități suprapuse
+        if any(
+            abs(h.cx - c.x) < 0.2 and abs(h.cy - c.y) < 0.2 and abs(h.radius_eq - r_eq) < 0.2 for h in holes
+        ):
+            continue
+        holes.append(HoleGeometry(id=len(holes), cx=c.x, cy=c.y, radius_eq=r_eq, polygon=poly))
 
     return Plate2D(id=str(uuid.uuid4()), name=Path(filename).stem, outer=outer, holes=holes)
 

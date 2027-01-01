@@ -3,7 +3,7 @@ from __future__ import annotations
 import time
 
 import numpy as np
-from scipy.ndimage import label
+from scipy.ndimage import gaussian_filter, label
 from shapely import contains_xy, prepare
 from shapely.geometry import Polygon
 from shapely.ops import unary_union
@@ -103,7 +103,7 @@ def _check_buckling(
 
 
 def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
-    """Generează buzunare CNC ghidate de FEA (Adaptive Truss sau FEA Isogrid) și verifică fizic rezultatul."""
+    """Generează buzunare through-all ghidate de FEA iterativ (FSD) și verifică fizic rezultatul."""
     t0 = time.perf_counter()
     mat = get_material(req.material_id)
     t_mm = req.thickness_mm
@@ -244,9 +244,10 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
     act_flat = ey_idx * nelx + ex_idx
     e_min = 1e-6
 
-    # 4. Analiză FEA pe placa plină -> câmp de stres Von Mises care ghidează grosimea nervurilor
-    _, vm_solid_act, _ = evaluate_plate_fea(
-        np.ones(n_act, dtype=np.float64),
+    # 4. Referință FEA pe placa plină (complianță + câmp inițial de stres)
+    solid_frac = _cell_material_fraction(plate_shape, cx, cy, res)
+    c_solid, vm_solid_act, _ = evaluate_plate_fea(
+        np.maximum(e_min, solid_frac.ravel()[act_flat]),
         ke,
         ik,
         jk,
@@ -260,7 +261,8 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
         res_mm=res,
         compute_vm=True,
     )
-    vm_solid_grid = np.zeros((nely, nelx), dtype=np.float64)
+
+    vm_guide = np.zeros((nely, nelx), dtype=np.float64)
     if vm_solid_act is not None:
         vm_u = vm_solid_act / max(float(np.percentile(vm_solid_act, 95.0)), 1e-12)
         if frame_free is not None and f_frame_mat is not None:
@@ -281,92 +283,117 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
             )
             if vm_fr_act is not None:
                 vm_u = vm_u + 0.45 * (vm_fr_act / max(float(np.percentile(vm_fr_act, 95.0)), 1e-12))
-        vm_solid_grid.ravel()[act_flat] = vm_u
+        vm_guide.ravel()[act_flat] = vm_u
 
-    if req.strategy == "isogrid":
-        pockets, rib_specs = generate_fea_isogrid_pockets(
-            plate=plate,
-            req=req,
-            plate_shape=plate_shape,
-            design_geom=design_geom,
-            vm_grid=vm_solid_grid,
-            in_plate=in_plate,
-            x0=x0,
-            y0=y0,
-            res=res,
-        )
-    else:
-        pockets, rib_specs = generate_adaptive_truss_pockets(
-            plate=plate,
-            req=req,
-            plate_shape=plate_shape,
-            keepout_geom=keepout_geom,
-            design_geom=design_geom,
-            vm_grid=vm_solid_grid,
-            in_plate=in_plate,
-            x0=x0,
-            y0=y0,
-            res=res,
-        )
-
-    # 5. Verificare FEA fizică finală (grame, MPa, SF, deformare, flambaj Euler)
-    pockets_union = unary_union(pockets) if pockets else Polygon()
-    final_geom = plate_shape.difference(pockets_union) if pockets else plate_shape
-    final_mass_pct = 100.0 * final_geom.area / max(plate_shape.area, 1e-6)
-
+    # 5. Buclă iterativă FSD (Fully Stressed Design): redistribuie materialul spre nervurile solicitate
     mass_before_g = (plate_shape.area * t_mm * mat.density_g_cm3) / 1000.0
+    n_iters = max(1, int(req.fsd_iterations))
+    best_score = -1.0
+    best_state: dict | None = None
+
+    for it in range(1, n_iters + 1):
+        if req.strategy == "isogrid":
+            pockets, rib_specs = generate_fea_isogrid_pockets(
+                plate=plate,
+                req=req,
+                plate_shape=plate_shape,
+                design_geom=design_geom,
+                vm_grid=vm_guide,
+                in_plate=in_plate,
+                x0=x0,
+                y0=y0,
+                res=res,
+            )
+        else:
+            pockets, rib_specs = generate_adaptive_truss_pockets(
+                plate=plate,
+                req=req,
+                plate_shape=plate_shape,
+                keepout_geom=keepout_geom,
+                design_geom=design_geom,
+                vm_grid=vm_guide,
+                in_plate=in_plate,
+                x0=x0,
+                y0=y0,
+                res=res,
+            )
+
+        pockets_union = unary_union(pockets) if pockets else Polygon()
+        final_geom = plate_shape.difference(pockets_union) if pockets else plate_shape
+        final_mass_pct = 100.0 * final_geom.area / max(plate_shape.area, 1e-6)
+
+        final_frac = _cell_material_fraction(final_geom, cx, cy, res)
+        final_frac = np.where(passive_solid, solid_frac, final_frac)
+
+        c_final, vm_act, max_disp_mm = evaluate_plate_fea(
+            np.maximum(e_min, final_frac.ravel()[act_flat]),
+            ke,
+            ik,
+            jk,
+            ndof,
+            edof_act,
+            free_dofs,
+            f_mat,
+            nu=mat.nu,
+            e_mpa=mat.e_mpa,
+            thickness_mm=t_mm,
+            res_mm=res,
+            compute_vm=True,
+        )
+
+        stiffness_retained = float(np.clip(100.0 * c_solid / max(c_final, 1e-12), 0.0, 100.0))
+        vm_grid = np.zeros((nely, nelx), dtype=np.float64)
+        if vm_act is not None:
+            vm_grid.ravel()[act_flat] = vm_act
+
+        vis_mask = in_plate & (final_frac > 0.25)
+        core_mask = in_plate & (final_frac >= 0.65)
+        vals = vm_grid[core_mask] if core_mask.any() else vm_grid[vis_mask]
+        peak_stress_mpa = float(np.percentile(vals, 99.0)) if vals.size else 0.0
+        safety_factor = min(99.9, mat.yield_mpa / max(peak_stress_mpa, 0.05))
+
+        # Scor compus: prioritizează Factorul de Siguranță + rigiditatea păstrată
+        score = (stiffness_retained / 100.0) * 0.45 + min(safety_factor, 20.0) / 20.0 * 0.55
+        if score > best_score:
+            best_score = score
+            best_state = {
+                "pockets": pockets,
+                "pockets_union": pockets_union,
+                "rib_specs": rib_specs,
+                "final_geom": final_geom,
+                "final_mass_pct": final_mass_pct,
+                "stiffness_retained": stiffness_retained,
+                "peak_stress_mpa": peak_stress_mpa,
+                "safety_factor": safety_factor,
+                "max_disp_mm": max_disp_mm,
+                "vm_grid": vm_grid,
+                "vis_mask": vis_mask,
+            }
+
+        # Actualizare amortizată a câmpului de stres pentru următoarea iterație FSD
+        if it < n_iters and vals.size > 0:
+            norm_scale = max(float(np.percentile(vals, 95.0)), 1e-6)
+            vm_cur_norm = np.clip(vm_grid / norm_scale, 0.0, 2.0)
+            vm_cur_smooth = gaussian_filter(vm_cur_norm, sigma=1.0)
+            vm_guide = np.where(in_plate, 0.45 * vm_guide + 0.55 * vm_cur_smooth, 0.0)
+
+    assert best_state is not None
+    pockets = best_state["pockets"]
+    pockets_union = best_state["pockets_union"]
+    final_geom = best_state["final_geom"]
+    final_mass_pct = best_state["final_mass_pct"]
+    stiffness_retained = best_state["stiffness_retained"]
+    peak_stress_mpa = best_state["peak_stress_mpa"]
+    safety_factor = best_state["safety_factor"]
+    max_disp_mm = best_state["max_disp_mm"]
+    vm_grid = best_state["vm_grid"]
+    vis_mask = best_state["vis_mask"]
+
     mass_after_g = (final_geom.area * t_mm * mat.density_g_cm3) / 1000.0
-
-    solid_frac = _cell_material_fraction(plate_shape, cx, cy, res)
-    final_frac = _cell_material_fraction(final_geom, cx, cy, res)
-    final_frac = np.where(passive_solid, solid_frac, final_frac)
-
-    c_solid, _, _ = evaluate_plate_fea(
-        np.maximum(e_min, solid_frac.ravel()[act_flat]),
-        ke,
-        ik,
-        jk,
-        ndof,
-        edof_act,
-        free_dofs,
-        f_mat,
-        nu=mat.nu,
-        e_mpa=mat.e_mpa,
-        thickness_mm=t_mm,
-        res_mm=res,
-        compute_vm=False,
-    )
-    c_final, vm_act, max_disp_mm = evaluate_plate_fea(
-        np.maximum(e_min, final_frac.ravel()[act_flat]),
-        ke,
-        ik,
-        jk,
-        ndof,
-        edof_act,
-        free_dofs,
-        f_mat,
-        nu=mat.nu,
-        e_mpa=mat.e_mpa,
-        thickness_mm=t_mm,
-        res_mm=res,
-        compute_vm=True,
-    )
-
-    stiffness_retained = float(np.clip(100.0 * c_solid / max(c_final, 1e-12), 0.0, 100.0))
     specific_gain = ((stiffness_retained / max(final_mass_pct, 1.0)) - 1.0) * 100.0
 
-    vm_grid = np.zeros((nely, nelx), dtype=np.float64)
-    if vm_act is not None:
-        vm_grid.ravel()[act_flat] = vm_act
-
-    vis_mask = in_plate & (final_frac > 0.25)
-    core_mask = in_plate & (final_frac >= 0.65)
-    vals = vm_grid[core_mask] if core_mask.any() else vm_grid[vis_mask]
-    peak_stress_mpa = float(np.percentile(vals, 99.0)) if vals.size else 0.0
-    safety_factor = min(99.9, mat.yield_mpa / max(peak_stress_mpa, 0.05))
-
     buckling_sf, buckling_risk_ribs, buckling_warning = _check_buckling(
-        rib_specs=rib_specs,
+        rib_specs=best_state["rib_specs"],
         vm_grid=vm_grid,
         solid_mask=vis_mask,
         x0=x0,
@@ -398,7 +425,7 @@ def optimize_plate(plate: Plate2D, req: OptimizeRequest) -> OptimizationResult:
         buckling_warning=buckling_warning,
         heatmap_png_b64=heatmap_b64,
         heatmap_bounds=heatmap_bounds,
-        iterations=1,
+        iterations=n_iters,
         elapsed_s=round(time.perf_counter() - t0, 2),
         grid_shape=(nelx, nely),
     )

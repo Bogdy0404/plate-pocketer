@@ -288,6 +288,7 @@ function buildPayload() {
     strategy: document.getElementById("strategy").value,
     cell_size_mm: parseFloat(document.getElementById("cellSize").value),
     frame_stiffness: document.getElementById("frameStiff").checked,
+      fsd_iterations: parseInt(document.getElementById("fsdIterations").value, 10),
     holes: [...holeConfigs.values()],
   };
 }

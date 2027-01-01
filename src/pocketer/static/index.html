@@ -111,6 +111,14 @@
             <input id="frameStiff" type="checkbox" checked />
           </div>
           <div class="row">
+            <span>FSD Passes:</span>
+            <select id="fsdIterations" style="max-width:165px;">
+              <option value="1">1 (Single Pass)</option>
+              <option value="3" selected>3 (Iterative FSD)</option>
+              <option value="5">5 (Deep FSD)</option>
+            </select>
+          </div>
+          <div class="row">
             <span>Mesh Quality:</span>
             <select id="quality">
               <option value="fast">Fast (~0.2s)</option>

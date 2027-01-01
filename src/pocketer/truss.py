@@ -23,7 +23,7 @@ def _extract_polygons(geom) -> list[Polygon]:
 
 
 def _sample_ring_arclength(ring_coords, spacing: float) -> list[tuple[float, float]]:
-    """Eșantionează conturul pe lungime de arc (fără aglomerare pe arce/curbe) păstrând colțurile reale."""
+    """Eșantionează conturul pe lungime de arc (fără aglomerare pe curbe) păstrând colțurile reale."""
     line = LineString(ring_coords)
     total_len = float(line.length)
     if total_len < 1e-3:
@@ -46,7 +46,6 @@ def _sample_ring_arclength(ring_coords, spacing: float) -> list[tuple[float, flo
             cos_a = float(np.clip(np.dot(v1, v2) / (n1 * n2), -1.0, 1.0))
             angles[i] = float(np.degrees(np.arccos(cos_a)))
 
-    # Extragem colțurile reale (maxime locale > 38°), separate la distanță rezonabilă
     min_sep = max(8.0, min(spacing * 0.35, 18.0))
     order = np.argsort(angles)[::-1]
     corner_s: list[float] = []
@@ -73,19 +72,18 @@ def _sample_ring_arclength(ring_coords, spacing: float) -> list[tuple[float, flo
     return [(float(p.x), float(p.y)) for p in (line.interpolate(s) for s in out_s)]
 
 
-def _deduplicate_tagged(
-    pts: list[tuple[float, float, bool]], min_dist: float
-) -> tuple[np.ndarray, list[bool]]:
-    kept_xy: list[tuple[float, float]] = []
-    kept_hole: list[bool] = []
+def _append_dedup(
+    kept_xy: list[tuple[float, float]],
+    kept_kind: list[str],
+    candidates: list[tuple[float, float]],
+    kind: str,
+    min_dist: float,
+) -> None:
     min_d2 = min_dist**2
-    for x, y, is_hole in pts:
+    for x, y in candidates:
         if all((x - kx) ** 2 + (y - ky) ** 2 >= min_d2 for kx, ky in kept_xy):
             kept_xy.append((x, y))
-            kept_hole.append(is_hole)
-    if not kept_xy:
-        return np.empty((0, 2), dtype=np.float64), []
-    return np.array(kept_xy, dtype=np.float64), kept_hole
+            kept_kind.append(kind)
 
 
 def _sample_edge_stress(
@@ -109,6 +107,33 @@ def _sample_edge_stress(
     return float(np.percentile(vm_grid[iy[valid], ix[valid]], 75.0))
 
 
+def _filter_cnc_pockets(
+    raw_void,
+    design_geom: Polygon,
+    endmill_d: float,
+) -> list[Polygon]:
+    """Rotunjește colțurile pentru freză păstrând toate buzunarele frezabile."""
+    r_fillet = endmill_d / 2.0 + 0.30
+    min_inscribed_r = endmill_d * 0.56
+    min_pocket_area = max(np.pi * (endmill_d * 0.95) ** 2, 32.0)
+
+    cnc_void = raw_void.buffer(-r_fillet, join_style="round", quad_segs=16).buffer(
+        r_fillet, join_style="round", quad_segs=16
+    )
+    cnc_void = cnc_void.intersection(design_geom)
+
+    pockets: list[Polygon] = []
+    for poly in _extract_polygons(cnc_void):
+        if poly.area < min_pocket_area or poly.buffer(-min_inscribed_r).is_empty:
+            continue
+        valid_holes = [ring for ring in poly.interiors if Polygon(ring).area >= 20.0]
+        clean = Polygon(poly.exterior, valid_holes).simplify(0.06, preserve_topology=True)
+        for p in _extract_polygons(clean):
+            if p.area >= min_pocket_area:
+                pockets.append(p)
+    return pockets
+
+
 def generate_adaptive_truss_pockets(
     plate: Plate2D,
     req: OptimizeRequest,
@@ -121,28 +146,44 @@ def generate_adaptive_truss_pockets(
     y0: float,
     res: float,
 ) -> tuple[list[Polygon], list[tuple[np.ndarray, np.ndarray, float]]]:
-    """Ground-Structure Adaptive Truss ghidat de FEA (îngroașă căile de forță și elimină nervurile inutile)."""
+    """Ground-Structure Adaptive Truss ghidat de FEA, optimizat pentru masă minimă."""
     minx, miny, maxx, maxy = plate.outer.bounds
     plate_min_dim = min(maxx - minx, maxy - miny)
-    # Pe plăci compacte, adaptăm pasul efectiv ca să rămână proporțional cu geometria
     cell = min(req.cell_size_mm, max(22.0, plate_min_dim * 0.95))
     cfg_by_id = {c.id: c for c in req.holes}
 
-    # 1. Nodurile structurale din găuri (au prioritate maximă la deduplicare)
-    hole_anchors: list[tuple[float, float, bool]] = []
+    outer_wall = plate.outer.difference(plate.outer.buffer(-req.wall_margin_mm))
+    prepare(outer_wall)
+
+    load_anchors: list[tuple[float, float]] = []
+    inner_mount_anchors: list[tuple[float, float]] = []
+    wall_mount_anchors: list[tuple[float, float]] = []
     large_holes = []
+
     for h in plate.holes:
         cfg = cfg_by_id.get(h.id)
         if cfg and cfg.role == "ignore":
             continue
         if h.radius_eq > 9.5:
             large_holes.append(h)
+            continue
+        if cfg and cfg.role in ("load_omni", "load_dir"):
+            load_anchors.append((h.cx, h.cy))
+            continue
+        margin = cfg.margin_mm if (cfg and cfg.margin_mm is not None) else req.default_hole_margin_mm
+        if outer_wall.intersects(h.polygon.buffer(margin + 1.0)):
+            wall_mount_anchors.append((h.cx, h.cy))
         else:
-            hole_anchors.append((h.cx, h.cy, True))
+            inner_mount_anchors.append((h.cx, h.cy))
 
-    # 2. Ancore pe inelul decupajelor mari (ex. motoare) doar departe de șuruburi
-    ring_anchors: list[tuple[float, float, bool]] = []
-    bolt_clear_d2 = max(16.0, cell * 0.45) ** 2
+    kept_xy: list[tuple[float, float]] = []
+    kept_kind: list[str] = []
+
+    _append_dedup(kept_xy, kept_kind, load_anchors, "load", min_dist=6.0)
+    _append_dedup(kept_xy, kept_kind, inner_mount_anchors, "mount_inner", min_dist=8.0)
+    _append_dedup(kept_xy, kept_kind, wall_mount_anchors, "mount_wall", min_dist=10.0)
+
+    ring_candidates: list[tuple[float, float]] = []
     for h in large_holes:
         cfg = cfg_by_id.get(h.id)
         margin = cfg.margin_mm if (cfg and cfg.margin_mm is not None) else req.default_hole_margin_mm
@@ -150,23 +191,17 @@ def generate_adaptive_truss_pockets(
         n_ring = max(6, int(np.ceil(2.0 * np.pi * ring_r / max(cell * 0.85, 22.0))))
         for k in range(n_ring):
             ang = 2.0 * np.pi * k / n_ring
-            px, py = h.cx + ring_r * np.cos(ang), h.cy + ring_r * np.sin(ang)
-            if all((px - bx) ** 2 + (py - by) ** 2 >= bolt_clear_d2 for bx, by, _ in hole_anchors):
-                ring_anchors.append((px, py, False))
+            ring_candidates.append((h.cx + ring_r * np.cos(ang), h.cy + ring_r * np.sin(ang)))
+    _append_dedup(kept_xy, kept_kind, ring_candidates, "ring", min_dist=max(14.0, cell * 0.35))
 
-    # 3. Ancore pe perimetru eșantionate pe lungime de arc (rezolvă plăcile curbe din STEP)
-    perim_anchors: list[tuple[float, float, bool]] = []
+    perim_candidates: list[tuple[float, float]] = []
     inner_outer = plate.outer.buffer(-req.wall_margin_mm)
     for poly in _extract_polygons(inner_outer):
-        for px, py in _sample_ring_arclength(poly.exterior.coords, spacing=cell):
-            perim_anchors.append((px, py, False))
+        perim_candidates.extend(_sample_ring_arclength(poly.exterior.coords, spacing=cell))
+    _append_dedup(kept_xy, kept_kind, perim_candidates, "perim", min_dist=max(10.0, min(cell * 0.35, 18.0)))
 
-    base_pts, base_is_hole = _deduplicate_tagged(
-        [*hole_anchors, *ring_anchors, *perim_anchors],
-        min_dist=max(8.0, min(cell * 0.35, 16.0)),
-    )
+    base_pts = np.array(kept_xy, dtype=np.float64) if kept_xy else np.empty((0, 2), dtype=np.float64)
 
-    # 4. Puncte interioare pe grilă triunghiulară în zonele largi deschise
     cx_mid, cy_mid = 0.5 * (minx + maxx), 0.5 * (miny + maxy)
     dy = cell * np.sqrt(3.0) / 2.0
     n_rows = int(np.ceil((maxy - miny) / dy)) + 2
@@ -192,15 +227,14 @@ def generate_adaptive_truss_pockets(
 
     if interior_pts:
         all_pts = np.vstack([base_pts, np.array(interior_pts, dtype=np.float64)])
-        is_hole_node = [*base_is_hole, *([False] * len(interior_pts))]
+        node_kinds = [*kept_kind, *(["interior"] * len(interior_pts))]
     else:
         all_pts = base_pts
-        is_hole_node = base_is_hole
+        node_kinds = kept_kind
 
     if len(all_pts) < 4:
         return [], []
 
-    # 5. Triangulare Delaunay + filtrare muchii valide
     tri = Delaunay(all_pts)
     edge_set: set[tuple[int, int]] = set()
     for a, b, c in tri.simplices:
@@ -209,6 +243,12 @@ def generate_adaptive_truss_pockets(
 
     outer_cov = plate.outer.buffer(1.0)
     prepare(outer_cov)
+    boundary = plate.outer.exterior
+    sliver_lim = min(
+        req.wall_margin_mm + req.min_rib_mm + 1.6 * req.endmill_diameter_mm,
+        0.30 * plate_min_dim,
+    )
+
     large_union = unary_union([h.polygon for h in large_holes]) if large_holes else None
     if large_union is not None:
         prepare(large_union)
@@ -224,6 +264,15 @@ def generate_adaptive_truss_pockets(
             continue
         if large_union is not None and large_union.contains(seg.interpolate(0.5, normalized=True)):
             continue
+        # Suprimă doar nervurile redundante lipite paralel de peretele exterior
+        if node_kinds[u] != "load" and node_kinds[v] != "load":
+            d_max = max(
+                boundary.distance(Point(p1[0], p1[1])),
+                boundary.distance(Point(p2[0], p2[1])),
+                boundary.distance(seg.interpolate(0.5, normalized=True)),
+            )
+            if d_max < sliver_lim:
+                continue
         s = _sample_edge_stress(p1, p2, vm_grid, in_plate, x0, y0, res)
         edges.append((u, v, seg, s))
         raw_stresses.append(s)
@@ -235,22 +284,19 @@ def generate_adaptive_truss_pockets(
     s_hi = max(float(np.percentile(s_arr, 95.0)), float(s_arr.max()), 1e-12)
     s_norm = np.clip(s_arr / s_hi, 0.0, 1.0)
 
-    # Protejăm cele mai solicitate 2 nervuri ale fiecărei găuri (ca nicio gaură să nu rămână flotantă)
+    # Protejăm nervuri DOAR pentru găurile de sarcină și șuruburile interioare neancorate în perete
     incident: dict[int, list[int]] = {}
     for ei, (u, v, _, _) in enumerate(edges):
         incident.setdefault(u, []).append(ei)
         incident.setdefault(v, []).append(ei)
 
     protected: set[int] = set()
-    for node_idx, is_h in enumerate(is_hole_node):
-        if is_h and node_idx in incident:
-            top_e = sorted(incident[node_idx], key=lambda idx: s_norm[idx], reverse=True)[:2]
+    for node_idx, kind in enumerate(node_kinds):
+        if kind in ("load", "mount_inner") and node_idx in incident:
+            n_keep = 3 if kind == "load" else 2
+            top_e = sorted(incident[node_idx], key=lambda idx: s_norm[idx], reverse=True)[:n_keep]
             protected.update(top_e)
 
-    # 6. Parametri CNC realiști după diametrul frezei
-    r_fillet = req.endmill_diameter_mm / 2.0 + 0.35
-    min_inscribed_r = req.endmill_diameter_mm * 0.60
-    min_pocket_area = max(np.pi * (req.endmill_diameter_mm * 1.15) ** 2, 32.0)
     max_rib = min(req.min_rib_mm * 3.0, cell * 0.42)
     target_area = (req.target_mass_pct / 100.0) * plate_shape.area
 
@@ -269,25 +315,10 @@ def generate_adaptive_truss_pockets(
             rib_geoms.append(seg.buffer(0.5 * w_rib, cap_style="round", quad_segs=8))
 
         ribs = unary_union(rib_geoms) if rib_geoms else Polygon()
-        raw_void = design_geom.difference(ribs)
-        cnc_void = raw_void.buffer(-r_fillet, join_style="round", quad_segs=16).buffer(
-            r_fillet, join_style="round", quad_segs=16
-        )
-        cnc_void = cnc_void.intersection(design_geom)
-
-        pockets: list[Polygon] = []
-        for poly in _extract_polygons(cnc_void):
-            if poly.area < min_pocket_area or poly.buffer(-min_inscribed_r).is_empty:
-                continue
-            valid_holes = [ring for ring in poly.interiors if Polygon(ring).area >= 20.0]
-            clean = Polygon(poly.exterior, valid_holes).simplify(0.06, preserve_topology=True)
-            for p in _extract_polygons(clean):
-                if p.area >= min_pocket_area:
-                    pockets.append(p)
+        pockets = _filter_cnc_pockets(design_geom.difference(ribs), design_geom, req.endmill_diameter_mm)
         kept_area = plate_shape.area - sum(p.area for p in pockets)
         return pockets, kept_area, rib_specs
 
-    # 7. Evaluare: îngroșăm nervurile pe căile de forță dacă avem buget, sau tăiem nervurile moarte dacă suntem peste țintă
     best_pockets, best_area, best_ribs = build_pockets(0.0, 0.0)
 
     if best_area < target_area:
@@ -301,10 +332,9 @@ def generate_adaptive_truss_pockets(
                 lo = mid
             else:
                 hi = mid
-    elif best_area > target_area * 1.04:
-        # Placă densă/mică: eliminăm progresiv nervurile neîncărcate ca să deschidem buzunare curate
-        lo, hi = 0.0, 0.72
-        for _ in range(7):
+    elif best_area > target_area * 1.02:
+        lo, hi = 0.0, 0.92
+        for _ in range(8):
             mid = 0.5 * (lo + hi)
             p_cand, a_cand, r_cand = build_pockets(0.0, mid)
             if abs(a_cand - target_area) < abs(best_area - target_area):
@@ -372,9 +402,6 @@ def generate_fea_isogrid_pockets(
     s_hi = max(float(np.percentile(s_arr, 95.0)), float(s_arr.max()), 1e-12)
     s_norm = np.clip(s_arr / s_hi, 0.0, 1.0)
 
-    r_fillet = req.endmill_diameter_mm / 2.0 + 0.35
-    min_inscribed_r = req.endmill_diameter_mm * 0.60
-    min_pocket_area = max(np.pi * (req.endmill_diameter_mm * 1.15) ** 2, 32.0)
     max_rib = min(req.min_rib_mm * 2.8, s * 0.40)
     target_area = (req.target_mass_pct / 100.0) * plate_shape.area
 
@@ -389,21 +416,7 @@ def generate_fea_isogrid_pockets(
             rib_geoms.append(seg.buffer(0.5 * w_rib, cap_style="round", quad_segs=8))
 
         ribs = unary_union(rib_geoms)
-        raw_void = design_geom.difference(ribs)
-        cnc_void = raw_void.buffer(-r_fillet, join_style="round", quad_segs=16).buffer(
-            r_fillet, join_style="round", quad_segs=16
-        )
-        cnc_void = cnc_void.intersection(design_geom)
-
-        pockets: list[Polygon] = []
-        for poly in _extract_polygons(cnc_void):
-            if poly.area < min_pocket_area or poly.buffer(-min_inscribed_r).is_empty:
-                continue
-            valid_holes = [ring for ring in poly.interiors if Polygon(ring).area >= 20.0]
-            clean = Polygon(poly.exterior, valid_holes).simplify(0.06, preserve_topology=True)
-            for p in _extract_polygons(clean):
-                if p.area >= min_pocket_area:
-                    pockets.append(p)
+        pockets = _filter_cnc_pockets(design_geom.difference(ribs), design_geom, req.endmill_diameter_mm)
         kept_area = plate_shape.area - sum(p.area for p in pockets)
         return pockets, kept_area, rib_specs
 

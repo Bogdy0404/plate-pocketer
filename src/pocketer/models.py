@@ -78,3 +78,4 @@ class OptimizeRequest(PreviewRequest):
     strategy: StrategyType = "truss"
     cell_size_mm: float = Field(default=44.0, ge=18.0, le=120.0)
     frame_stiffness: bool = True
+    fsd_iterations: int = Field(default=3, ge=1, le=5)
